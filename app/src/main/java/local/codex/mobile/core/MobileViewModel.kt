@@ -686,6 +686,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         }
         if (target == "Controle do dispositivo" && DeviceControlSession.chat != chat) {
             result.remove("image")
+            result.remove("images")
             result.put("error", "Sessão de controle encerrada.")
         }
         result.put("chat", chat).put("id", id)

@@ -17,6 +17,10 @@ internal class DeviceControlIndicator(context: Context) : View(context) {
     private val icon = BitmapFactory.decodeResource(resources, R.drawable.ic_codex_official)
     private val density = resources.displayMetrics.density
     private var message = "Codex está controlando o dispositivo…"
+    internal var gesture: FloatArray? = null
+        set(value) { field = value; invalidate() }
+    internal var region: RectF? = null
+        set(value) { field = value; invalidate() }
     private fun dp(value: Float) = value * density
 
     fun updateMessage(value: String) { message = value; invalidate() }
@@ -33,6 +37,16 @@ internal class DeviceControlIndicator(context: Context) : View(context) {
         postInvalidateDelayed(50)
         canvas.drawRoundRect(stroke / 2, stroke / 2, width - stroke / 2, height - stroke / 2, dp(22f), dp(22f), paint)
         paint.shader = null
+        paint.color = 0xff8cc7ff.toInt()
+        paint.strokeWidth = dp(2f)
+        region?.let { canvas.drawRect(it, paint) }
+        gesture?.let {
+            paint.strokeWidth = dp(4f)
+            canvas.drawLine(it[0], it[1], it[2], it[3], paint)
+            canvas.drawCircle(it[0], it[1], dp(12f), paint)
+            if (it[4] == 1f) canvas.drawCircle(it[0], it[1], dp(19f), paint)
+            if (it[0] != it[2] || it[1] != it[3]) canvas.drawCircle(it[2], it[3], dp(7f), paint)
+        }
         paint.style = Paint.Style.FILL
         val top = dp(40f)
         val iconSize = dp(34f)
