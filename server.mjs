@@ -302,7 +302,7 @@ function notify({ method, params: p = {}, id }) {
       const timer = setTimeout(() => finishBridge(key, { error: 'Execução Android expirou.' }), 150000);
       timer.unref();
       const routine = !credentialCall && !deviceCall && yoloTurns.has(chat.id) ?
-        (target === 'ADB shell' ? command : routineAndroidQuery(command, cwd, target)) : null;
+        (target === 'ADB shell' || target === 'Termux' ? command : routineAndroidQuery(command, cwd, target)) : null;
       bridgeCalls.set(key, { request: id, chat, target, command: routine ?? command, cwd, timer, alias: credentialCall ? alias : null, credentialUrl, credentialFile });
       const automatic = routine !== null;
       approvals.set(key, { id: key, chatId: chat.id, android: !credentialCall, credential: credentialCall, automatic,
@@ -327,6 +327,7 @@ function notify({ method, params: p = {}, id }) {
   const entry = p.item;
   switch (method) {
     case 'turn/started':
+      chat.running = true;
       chat.turn = p.turn.id;
       chat.turnStartedMs = Number.isFinite(p.turn.startedAt) ? p.turn.startedAt * 1000 : Date.now();
       break;
@@ -802,18 +803,18 @@ http.createServer(async (request, response) => {
         if (typeof value !== 'string') throw new Error('Arquivo inválido.');
         const source = await selectable(value);
         const stats = await fs.stat(source);
-        if (!stats.isFile() || stats.size > 25 * 1024 * 1024) {
-          throw new Error('Selecione arquivos com até 25 MB cada.');
-        }
+        if (!stats.isFile() && !stats.isDirectory()) throw new Error('Arquivo ou pasta inválida.');
         return {
-          source, name: path.basename(source).replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(-110)
+          source, reference: stats.isDirectory() || stats.size > 25 * 1024 * 1024,
+          name: path.basename(source).replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(-110)
         };
       }));
       const target = path.join(chat.storage || workspace, chat.id, 'Anexos');
       await fs.mkdir(target, { recursive: true });
       const attachments = [];
       try {
-        for (const { source, name } of files) {
+        for (const { source, name, reference } of files) {
+          if (reference) continue;
           const id = randomUUID() + '-' + name;
           await fs.copyFile(source, path.join(target, id));
           attachments.push({ id, name, image: imagePath(source) });
@@ -822,7 +823,7 @@ http.createServer(async (request, response) => {
         await Promise.allSettled(attachments.map(attachment => fs.unlink(path.join(target, attachment.id))));
         throw error;
       }
-      return reply({ attachments });
+      return reply({ attachments, references: files.filter(file => file.reference).map(file => file.source) });
     }
     if (route === 'api/conversation') {
       if (data.action === 'delete') {
@@ -975,6 +976,37 @@ http.createServer(async (request, response) => {
       const requestId = data.requestId || randomUUID();
       const previous = chat.messages.find(message => message.id === requestId && message.type === 'user');
       if (previous?.delivery === 'accepted') return reply({}, 202);
+      const goalCommand = /^\/goal(?:\s+([\s\S]*))?$/.exec(String(data.text || '').trim());
+      if (goalCommand && !data.attachments?.length) {
+        const objective = goalCommand[1]?.trim() || '';
+        if (objective.length > 4000) throw new Error('O objetivo pode ter até 4.000 caracteres.');
+        await connect();
+        if (!chat.thread && objective && !['pause', 'resume', 'clear'].includes(objective)) {
+          idle(chat);
+          const result = await rpc('thread/start', { cwd: chat.cwd, model: chat.model,
+            ...(androidTools.length ? { dynamicTools: androidTools } : {}) });
+          chat.thread = result.thread.id;
+          loaded.add(chat.thread);
+          await save(chat);
+        } else if (chat.thread && !loaded.has(chat.thread)) {
+          await rpc('thread/resume', { threadId: chat.thread, cwd: chat.cwd, excludeTurns: true });
+          loaded.add(chat.thread);
+        }
+        const threadId = chat.thread;
+        let goal;
+        if (threadId && objective === 'clear') await rpc('thread/goal/clear', { threadId });
+        else if (threadId && objective) {
+          const params = objective === 'pause' ? { status: 'paused' } : objective === 'resume'
+            ? { status: 'active' } : { objective, status: 'active' };
+          ({ goal } = await rpc('thread/goal/set', { threadId, ...params }));
+        } else if (threadId) ({ goal } = await rpc('thread/goal/get', { threadId }));
+        item(chat, requestId, 'user', { text: goalCommand[0], delivery: 'accepted' });
+        item(chat, randomUUID(), 'agent', { text: goal
+          ? '**Objetivo (' + goal.status + ')**\n\n' + goal.objective : 'Nenhum objetivo nesta conversa.' });
+        await save(chat);
+        touch();
+        return reply({}, 202);
+      }
       idle(chat);
       if (previous) return reply({ error: previous.deliveryError || 'O envio anterior foi interrompido. Confira o histórico antes de reenviar.' }, 422);
       const text = String(data.text || '').trim();

@@ -310,8 +310,11 @@ class MainActivity : ComponentActivity() {
                                     vm.configure(model, effort) { modal = null }
                                 }
                                 "attachments" -> AttachmentSheet({ modal = null }) { mode ->
-                                    modal = null
-                                    nav.navigate("explorer/$mode")
+                                    modal = if (mode == "images") "media" else null
+                                    if (mode != "images") nav.navigate("explorer/$mode")
+                                }
+                                "media" -> MediaPicker(granted, state.busy || state.running, { modal = null }, askGrant) { paths ->
+                                    vm.attach(paths) { modal = null }
                                 }
                             }
                             CredentialAuthorization(state, vm)

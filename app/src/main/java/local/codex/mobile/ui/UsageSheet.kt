@@ -2,7 +2,7 @@ package local.codex.mobile.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -18,7 +18,8 @@ import kotlin.math.roundToInt
         limits.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex")
             ?: limits.optJSONObject("rateLimits")
     }
-    val windows = listOfNotNull(snapshot?.optJSONObject("primary"), snapshot?.optJSONObject("secondary"))
+    val reported = listOfNotNull(snapshot?.optJSONObject("primary"), snapshot?.optJSONObject("secondary"))
+    val windows = reported
         .map { RateWindow(it.optInt("windowDurationMins"), it.optDouble("usedPercent")) }
     val context = state.chat?.optJSONObject("usage")
     val contextWindow = context?.optLong("modelContextWindow", -1) ?: -1
@@ -29,6 +30,13 @@ import kotlin.math.roundToInt
     }
 
     ModalBottomSheet(onDismissRequest = dismiss, containerColor = Ink.Surface) {
+        var now by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                now = System.currentTimeMillis() / 1000
+                kotlinx.coroutines.delay(1000)
+            }
+        }
         Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(15.dp)
         ) {
@@ -47,6 +55,17 @@ import kotlin.math.roundToInt
                         gapSize = 0.dp,
                         drawStopIndicator = {}
                     )
+                    val windowMinutes = when (label) { "5 h" -> 300; "Semanal" -> 10_080; else -> 0 }
+                    val reset = reported.firstOrNull { it.optInt("windowDurationMins") == windowMinutes }
+                        ?.optLong("resetsAt", 0) ?: 0
+                    if (windowMinutes > 0 && reset > 0) {
+                        val seconds = (reset - now).coerceAtLeast(0)
+                        val parts = listOf(seconds / 86400 to "d", seconds / 3600 % 24 to "h",
+                            seconds / 60 % 60 to "min", seconds % 60 to "s")
+                        val remainingTime = parts.dropWhile { it.first == 0L }.take(2)
+                            .joinToString(" ") { "${it.first} ${it.second}" }.ifBlank { "0 s" }
+                        Text("Renova em $remainingTime", color = Ink.Muted, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
             if (state.rateLimitsLoading) LinearProgressIndicator(Modifier.fillMaxWidth())

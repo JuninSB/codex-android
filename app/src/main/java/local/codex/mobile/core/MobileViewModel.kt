@@ -464,8 +464,17 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         val files = response.optJSONArray("attachments").objects().map {
             Attachment(it.getString("id"), it.getString("name"), it.optBoolean("image"))
         }
-        if (state.value.active == id) mutable.update { it.copy(attachments = it.attachments + files) }
-        else drafts[id]?.let { drafts[id] = it.first to (it.second + files) }
+        val references = response.optJSONArray("references")
+        fun withReferences(prompt: String): String = buildString {
+            append(prompt)
+            for (index in 0 until (references?.length() ?: 0)) {
+                if (isNotEmpty()) append('\n')
+                append("Caminho local: ").append(org.json.JSONObject.quote(references!!.getString(index)))
+            }
+        }
+        if (state.value.active == id) mutable.update {
+            it.copy(prompt = withReferences(it.prompt), attachments = it.attachments + files)
+        } else drafts[id]?.let { drafts[id] = withReferences(it.first) to (it.second + files) }
         close()
     }
 
@@ -523,8 +532,11 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         val snapshot = state.value
         if (snapshot.account == null || snapshot.busy) return
         val entry = snapshot.queue.firstOrNull { queued ->
+            val goalControl = queued.attachments.length() == 0 &&
+                Regex("""/goal(?:\s+(?:pause|resume|clear))?""").matches(queued.text.trim())
             (!snapshot.vaultExists || snapshot.vaultUnlocked || mentionedAliases(queued.text).isEmpty()) &&
-                queued.error == null && snapshot.chats.none { it.string("id") == queued.chat && it.optBoolean("running") }
+                queued.error == null && (goalControl ||
+                    snapshot.chats.none { it.string("id") == queued.chat && it.optBoolean("running") })
         } ?: return
         mutable.update { it.copy(sending = entry.id) }
         try {

@@ -202,7 +202,7 @@ import org.json.JSONObject
         listOf(
             Triple("files", "Arquivos", R.drawable.symbol_attach_file),
             Triple("images", "Imagens", R.drawable.symbol_image),
-            Triple("projects", "Pasta do projeto", R.drawable.symbol_folder_open)
+            Triple("directories", "Pastas", R.drawable.symbol_folder_open)
         ).forEach { (mode, label, icon) ->
             ListItem(
                 modifier = Modifier.clickable { open(mode) },
@@ -225,6 +225,7 @@ import org.json.JSONObject
     initialFile: String? = null
 ) {
     val project = mode == "projects"
+    val mentionDirectory = mode == "directories"
     val browse = mode == "browse"
     val root = if (shared) "/sdcard" else "/root/Projetos"
     var location by rememberSaveable { mutableStateOf(initialFile?.substringBeforeLast('/')?.ifBlank { "/" }
@@ -325,10 +326,11 @@ import org.json.JSONObject
         }
         if (!browse) Button(onClick = {
             if (project) resolved?.let { vm.chooseFolder(it, back) }
+            else if (mentionDirectory) resolved?.let { vm.attach(listOf(it), back) }
             else vm.attach(selected, back)
-        }, enabled = (if (project) resolved != null else selected.isNotEmpty()) && !state.busy && !state.running,
+        }, enabled = (if (project || mentionDirectory) resolved != null else selected.isNotEmpty()) && !state.busy && !state.running,
             modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(min = 48.dp)) {
-            Text(if (project) "Usar esta pasta" else "Anexar (${selected.size})")
+            Text(if (project) "Usar esta pasta" else if (mentionDirectory) "Mencionar esta pasta" else "Anexar (${selected.size})")
         }
     }
     if (showVolumes) {
