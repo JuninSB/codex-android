@@ -1,6 +1,7 @@
 package local.codex.mobile.ui
 
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -11,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.window.Dialog
@@ -134,8 +136,13 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
                         else artifactLink(local!!)
                     val links = androidx.compose.ui.platform.LocalUriHandler.current
                     val label = only.children().filterIsInstance<Text>().joinToString("") { it.literal }
-                    OutlinedButton(onClick = { links.openUri(target) }) {
-                        Text(if (apk) label.takeIf { it.startsWith("Baixar", true) } ?: "Baixar APK"
+                    OutlinedButton(onClick = { links.openUri(target) },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Ink.Text)) {
+                        if (apk) {
+                            ApkIcon(local)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(if (apk) "Instalar APK"
                             else label.ifBlank { local!!.trimEnd('/').substringAfterLast('/') })
                     }
                     return
@@ -223,6 +230,36 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
         }
         else -> Text(buildAnnotatedString { inline(node, artifacts) }, style = MaterialTheme.typography.bodyLarge)
     }
+}
+
+@Composable private fun ApkIcon(path: String?) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val access = LocalArtifactAccess.current
+    val icon by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, path, access?.connected) {
+        value = if (path == null || access?.connected != true) null else
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val dir = java.io.File(context.cacheDir, "apk-icones").apply { mkdirs() }
+                    val temp = java.io.File.createTempFile("icone-", ".apk", dir)
+                    try {
+                        temp.outputStream().use { access.download(path, it) }
+                        val info = context.packageManager.getPackageArchiveInfo(temp.absolutePath, 0)
+                            ?: return@runCatching null
+                        val app = info.applicationInfo ?: return@runCatching null
+                        app.sourceDir = temp.absolutePath
+                        app.publicSourceDir = temp.absolutePath
+                        val drawable = context.packageManager.getApplicationIcon(app)
+                        val bitmap = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+                        drawable.setBounds(0, 0, 96, 96)
+                        drawable.draw(android.graphics.Canvas(bitmap))
+                        bitmap.asImageBitmap()
+                    } finally { temp.delete() }
+                }.getOrNull()
+            }
+    }
+    val image = icon
+    if (image == null) Symbol(R.drawable.symbol_attach_file, null)
+    else Image(image, contentDescription = "Ícone do aplicativo", modifier = Modifier.size(32.dp))
 }
 
 private val codeTokens = Regex(

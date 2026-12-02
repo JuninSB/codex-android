@@ -216,33 +216,30 @@ class MainActivity : ComponentActivity() {
 
                 var messageTarget by remember { mutableStateOf<Int?>(null) }
                 var downloadPrompt by rememberSaveable { mutableStateOf<String?>(null) }
-                var downloadSource by rememberSaveable { mutableStateOf<String?>(null) }
-                val saveApk = rememberLauncherForActivityResult(
-                    ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
-                ) { uri ->
-                    val source = downloadSource
-                    downloadSource = null
-                    if (uri != null && source != null) scope.launch {
-                        try {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                checkNotNull(contentResolver.openOutputStream(uri)).use { vm.download(source, it) }
-                            }
-                            vm.report("APK salvo.")
-                        } catch (error: Exception) {
-                            if (error is kotlinx.coroutines.CancellationException) throw error
-                            vm.report(error.message ?: "Não foi possível salvar o APK.")
-                        }
-                    }
-                }
                 downloadPrompt?.let { target ->
                     val filename = target.substringBefore('?').substringAfterLast('/').ifBlank { "app.apk" }
-                    AlertDialog(onDismissRequest = { downloadPrompt = null }, title = { Text("Baixar APK?") },
+                    AlertDialog(onDismissRequest = { downloadPrompt = null }, title = { Text("Instalar APK?") },
                         text = { Text(filename) }, confirmButton = {
                             TextButton(onClick = {
                                 downloadPrompt = null
                                 if (target.startsWith("https://")) openBrowser(target)
-                                else { downloadSource = target; saveApk.launch(filename) }
-                            }) { Text("Baixar") }
+                                else scope.launch {
+                                    try {
+                                        val apk = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            val dir = java.io.File(cacheDir, "exportacoes").apply { mkdirs() }
+                                            val file = java.io.File(java.nio.file.Files.createTempDirectory(dir.toPath(), "apk-").toFile(), "app.apk")
+                                            file.outputStream().use { vm.download(target, it) }
+                                            file
+                                        }
+                                        val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.exports", apk)
+                                        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                                    } catch (error: Exception) {
+                                        if (error is kotlinx.coroutines.CancellationException) throw error
+                                        vm.report(error.message ?: "Não foi possível abrir o instalador.")
+                                    }
+                                }
+                            }) { Text("Instalar") }
                         }, dismissButton = { TextButton(onClick = { downloadPrompt = null }) { Text("Cancelar") } })
                 }
                 CompositionLocalProvider(

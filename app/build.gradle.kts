@@ -11,8 +11,8 @@ android {
         applicationId = "local.codex.mobile"
         minSdk = 30
         targetSdk = 35
-        versionCode = 26
-        versionName = "2.1.22"
+        versionCode = 27
+        versionName = "2.1.23"
         ndk { abiFilters += "arm64-v8a" }
     }
     flavorDimensions += "deviceControl"
