@@ -215,11 +215,45 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var messageTarget by remember { mutableStateOf<Int?>(null) }
+                var downloadPrompt by rememberSaveable { mutableStateOf<String?>(null) }
+                var downloadSource by rememberSaveable { mutableStateOf<String?>(null) }
+                val saveApk = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+                ) { uri ->
+                    val source = downloadSource
+                    downloadSource = null
+                    if (uri != null && source != null) scope.launch {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                checkNotNull(contentResolver.openOutputStream(uri)).use { vm.download(source, it) }
+                            }
+                            vm.report("APK salvo.")
+                        } catch (error: Exception) {
+                            if (error is kotlinx.coroutines.CancellationException) throw error
+                            vm.report(error.message ?: "Não foi possível salvar o APK.")
+                        }
+                    }
+                }
+                downloadPrompt?.let { target ->
+                    val filename = target.substringBefore('?').substringAfterLast('/').ifBlank { "app.apk" }
+                    AlertDialog(onDismissRequest = { downloadPrompt = null }, title = { Text("Baixar APK?") },
+                        text = { Text(filename) }, confirmButton = {
+                            TextButton(onClick = {
+                                downloadPrompt = null
+                                if (target.startsWith("https://")) openBrowser(target)
+                                else { downloadSource = target; saveApk.launch(filename) }
+                            }) { Text("Baixar") }
+                        }, dismissButton = { TextButton(onClick = { downloadPrompt = null }) { Text("Cancelar") } })
+                }
                 CompositionLocalProvider(
-                    LocalArtifactAccess provides ArtifactAccess(state.chat?.string("cwd"), state.connected, vm::readFile, vm::mediaUrl),
+                    LocalArtifactAccess provides ArtifactAccess(state.chat?.string("cwd"), state.connected, vm::readFile, vm::mediaUrl, vm::download),
                     LocalUriHandler provides object : UriHandler {
                         override fun openUri(uri: String) {
                             when {
+                                uri.startsWith("codex-download:") -> {
+                                    releaseInput()
+                                    downloadPrompt = Uri.decode(uri.removePrefix("codex-download:"))
+                                }
                                 uri.startsWith("codex-file:") -> {
                                     releaseInput()
                                     nav.navigate("explorer/browse?file=" + uri.removePrefix("codex-file:"))

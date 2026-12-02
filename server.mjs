@@ -310,7 +310,8 @@ function notify({ method, params: p = {}, id }) {
       touch();
       return;
     }
-    const supported = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'];
+    const supported = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval',
+      'item/tool/requestUserInput', 'tool/requestUserInput'];
     if (chat && method === 'item/commandExecution/requestApproval' && previouslyAuthorizedDeletion(chat, p)) {
       send({ id, result: { decision: 'accept' } });
       return;
@@ -326,6 +327,9 @@ function notify({ method, params: p = {}, id }) {
   if (!chat) return;
   const entry = p.item;
   switch (method) {
+    case 'serverRequest/resolved':
+      if (approvals.get(String(p.requestId))?.chatId === chat.id) approvals.delete(String(p.requestId));
+      break;
     case 'turn/started':
       chat.running = true;
       chat.turn = p.turn.id;
@@ -664,6 +668,15 @@ http.createServer(async (request, response) => {
           return reply({ name: path.basename(file), image: imagePath(file), bytes: stats.size });
         }
         if (!stats.isFile()) return reply({ error: 'Escolha um arquivo ou pasta.' }, 400);
+        if (url.searchParams.get('download') === 'true') {
+          response.writeHead(200, { 'Content-Type': 'application/octet-stream',
+            'Content-Length': stats.size, 'Cache-Control': 'no-store' });
+          const stream = createReadStream(file);
+          stream.on('error', error => response.destroy(error));
+          response.once('close', () => stream.destroy());
+          stream.pipe(response);
+          return;
+        }
         const handle = await fs.open(file, 'r');
         try {
           const image = imagePath(file);
@@ -955,6 +968,26 @@ http.createServer(async (request, response) => {
       finishBridge(String(data.id), data);
       return reply({});
     }
+    if (route === 'api/answer') {
+      const key = String(data.id);
+      const pendingInput = approvals.get(key);
+      if (pendingInput?.chatId !== chat.id || !pendingInput.method?.endsWith('/requestUserInput'))
+        return reply({ error: 'A pergunta expirou.' }, 409);
+      const answers = Object.create(null);
+      if (!data.skip) for (const question of pendingInput.params.questions || []) {
+        const answer = data.answers?.[question.id];
+        if (typeof answer !== 'string' || !answer.trim() || answer.length > 4000)
+          return reply({ error: 'Responda todas as perguntas.' }, 400);
+        if (Array.isArray(question.options) && question.options.length && !question.isOther &&
+            !question.options.some(option => option.label === answer))
+          return reply({ error: 'Escolha uma das opções.' }, 400);
+        answers[question.id] = { answers: [answer] };
+      }
+      send({ id: pendingInput.id, result: { answers } });
+      approvals.delete(key);
+      touch();
+      return reply({});
+    }
     if (route === 'api/approval') {
       const request = approvals.get(String(data.id));
       if (request?.chatId !== chat.id) throw new Error('A aprovação expirou.');
@@ -1007,6 +1040,27 @@ http.createServer(async (request, response) => {
         touch();
         return reply({}, 202);
       }
+      if (chat.running && chat.turn && chat.thread && !data.attachments?.length && !goalCommand) {
+        if (previous) return reply({ error: 'Confira o histórico antes de reenviar.' }, 422);
+        const text = String(data.text || '').trim();
+        if (!text) throw new Error('Escreva uma mensagem.');
+        const message = item(chat, requestId, 'user', { text, delivery: 'starting' });
+        await save(chat);
+        try {
+          await rpc('turn/steer', { threadId: chat.thread, expectedTurnId: chat.turn,
+            input: [{ type: 'text', text, text_elements: [] }] });
+        } catch (error) {
+          message.delivery = 'failed';
+          message.deliveryError = error.message;
+          await save(chat);
+          touch();
+          throw error;
+        }
+        message.delivery = 'accepted';
+        await save(chat);
+        touch();
+        return reply({}, 202);
+      }
       idle(chat);
       if (previous) return reply({ error: previous.deliveryError || 'O envio anterior foi interrompido. Confira o histórico antes de reenviar.' }, 422);
       const text = String(data.text || '').trim();
@@ -1053,6 +1107,7 @@ http.createServer(async (request, response) => {
             'Codex Mobile UI metadata. This is user message #' + ordinal + ' in this chat.',
             'When referencing a user message, use [mensagem](message:N) with its 1-based user message number.',
             'Use Markdown links to show existing paths, e.g. [arquivo](./relatorio.md) and [pasta](./Anexos/).',
+            'To display a download button for an APK, put its Markdown link in its own paragraph, e.g. [Baixar APK](./app.apk). Use a real local path or HTTPS URL.',
             'Use Markdown images for local images, e.g. ![prévia](./figura.png). Percent-encode spaces in paths.',
             ...(deviceControlEnabled ? ['Use device_control to inspect or interact with the Android screen when requested. If device_control is unavailable in an older thread, use adb_shell with command codex-device: followed by JSON, for example codex-device:{\"action\":\"screenshot\"}. Supported actions are screenshot, tap, long_press, swipe, back, home, open_app, speak, insert_text and watch_region. Use insert_text with text for Unicode at the focused selection. For screenshot use x,y,width,height in screen pixels and optional outputWidth/outputHeight. For watch_region choose a rectangle inside the screen away from the indicator, changedPixels and timeoutMs; on change the tool returns so you can run the requested command. Set capture:true and delayMs for a delayed regional screenshot. Use speak with a brief message to describe current progress in the floating indicator; never include passwords or tokens. Gestures use integer x, y, optional x2, y2 and duration; open_app uses package. A password-protected session is required. If the user explicitly asks to send a message to a clear destination, treat that request as authorization for that send. If the user asks only to draft, or the destination or intended content is unclear, do not send until clarified. Ask for explicit confirmation before other irreversible actions such as purchasing or deleting. Request screenshot for current visual context before and after actions.'] : []),
             'Reference a credential by known alias only, e.g. [+alias](credential:alias). Authorization is a separate app action. When explicitly asked to write a token to a file, call credential_shell with command file:relative-path; the app approves the destination and writes it without disclosing the secret to you.',

@@ -82,6 +82,14 @@ class CodexClient(private val origin: String) {
         JSONObject(body(Request.Builder().url(url(route))
             .post(data.toString().toRequestBody("application/json".toMediaType())).build()))
 
+    suspend fun download(path: String, output: java.io.OutputStream) = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url("file", mapOf("path" to path, "download" to "true"))).build()
+        http.newCall(request).execute().use { result ->
+            check(result.isSuccessful) { "Arquivo indisponível (HTTP ${result.code})." }
+            checkNotNull(result.body).byteStream().use { it.copyTo(output) }
+        }
+    }
+
     suspend fun models() =
         JSONArray(getBody("models")).objects().filterNot { it.optBoolean("hidden") }
 

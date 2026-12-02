@@ -125,6 +125,22 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
     when (node) {
         is org.commonmark.node.Paragraph -> {
             val only = node.firstChild?.takeIf { it.next == null }
+            if (only is Link) {
+                val local = artifacts?.resolve(only.destination, allowBare = true)
+                val remote = only.destination.takeIf { it.startsWith("https://") && safeUrl(it) }
+                val apk = (local ?: remote)?.substringBefore('?')?.endsWith(".apk", ignoreCase = true) == true
+                if (apk || (local != null && !isArtifactImage(local))) {
+                    val target = if (apk) "codex-download:" + android.net.Uri.encode(local ?: remote!!)
+                        else artifactLink(local!!)
+                    val links = androidx.compose.ui.platform.LocalUriHandler.current
+                    val label = only.children().filterIsInstance<Text>().joinToString("") { it.literal }
+                    OutlinedButton(onClick = { links.openUri(target) }) {
+                        Text(if (apk) label.takeIf { it.startsWith("Baixar", true) } ?: "Baixar APK"
+                            else label.ifBlank { local!!.trimEnd('/').substringAfterLast('/') })
+                    }
+                    return
+                }
+            }
             val filename = when (only) {
                 is Text -> only.literal.trim()
                 is Code -> only.literal.trim()

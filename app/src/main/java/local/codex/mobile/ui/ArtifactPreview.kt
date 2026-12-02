@@ -7,6 +7,8 @@ import android.net.Uri
 import android.webkit.MimeTypeMap
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -34,7 +36,8 @@ internal class ArtifactAccess(
     val project: String?,
     val connected: Boolean,
     val read: suspend (String, Boolean, Boolean) -> LocalArtifact,
-    val media: (String) -> String?
+    val media: (String) -> String?,
+    val download: suspend (String, java.io.OutputStream) -> Unit
 )
 
 internal val LocalArtifactAccess = staticCompositionLocalOf<ArtifactAccess?> { null }
@@ -138,6 +141,22 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
     var opening by remember(path) { mutableStateOf(false) }
     var failure by remember(path) { mutableStateOf<String?>(null) }
     val file = preview?.getOrNull()
+    val filename = file?.name ?: path.substringAfterLast('/')
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null && access != null) scope.launch {
+            opening = true
+            failure = null
+            try {
+                withContext(Dispatchers.IO) {
+                    checkNotNull(context.contentResolver.openOutputStream(uri)).use { access.download(path, it) }
+                }
+                dismiss()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                failure = error.message ?: "Não foi possível salvar o arquivo."
+            } finally { opening = false }
+        }
+    }
     file?.directory?.let { directory ->
         LaunchedEffect(directory) { openDirectory(directory) }
         return
@@ -159,28 +178,27 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
                         if (file.truncated) Text("Prévia parcial", color = Ink.Muted)
                     }
                     file != null -> Text("Prévia indisponível para este formato.")
-                    else -> Text(preview?.exceptionOrNull()?.message ?: "Arquivo indisponível.")
+                    else -> Text("Sem prévia. Tente abrir em outro app ou salvar uma cópia.")
                 }
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
             TextButton(enabled = access?.connected == true && !opening, onClick = {
+                save.launch(filename.ifBlank { "arquivo" })
+            }) { Text("Salvar cópia") }
+            TextButton(enabled = access?.connected == true && !opening, onClick = {
                 val reader = access ?: return@TextButton
                 opening = true
                 scope.launch {
                     try {
-                        val artifact = reader.read(path, true, false)
-                        if (artifact.directory != null) {
-                            openDirectory(artifact.directory)
-                            return@launch
-                        }
                         val copy = withContext(Dispatchers.IO) {
                             val folder = File(context.cacheDir, "exportacoes").apply { mkdirs() }
                             folder.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000 }
                                 ?.forEach(File::deleteRecursively)
-                            val target = File(java.nio.file.Files.createTempDirectory(folder.toPath(), "arquivo-").toFile(), artifact.name)
-                            target.writeBytes(artifact.bytes)
+                            val target = File(java.nio.file.Files.createTempDirectory(folder.toPath(), "arquivo-").toFile(),
+                                filename.substringAfterLast('/').takeUnless { it == "." || it == ".." }.orEmpty().ifBlank { "arquivo" })
+                            target.outputStream().use { reader.download(path, it) }
                             target
                         }
                         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(copy.extension.lowercase())
@@ -188,7 +206,7 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
                         val address = FileProvider.getUriForFile(context, "${context.packageName}.exports", copy)
                         val intent = Intent(Intent.ACTION_VIEW).setDataAndType(address, mime)
                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        context.startActivity(Intent.createChooser(intent, "Abrir com"))
+                        context.startActivity(intent)
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
                         failure = if (error is ActivityNotFoundException) "Nenhum app externo pode abrir este arquivo."

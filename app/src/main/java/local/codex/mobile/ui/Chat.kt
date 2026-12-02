@@ -599,6 +599,10 @@ private fun durationText(millis: Long): String {
 
 @Composable private fun Approval(request: JSONObject, vm: MobileViewModel) {
     val params = request.optJSONObject("params")
+    if (request.optString("method").endsWith("/requestUserInput")) {
+        QuestionCard(request, vm)
+        return
+    }
     Surface(Modifier.fillMaxWidth().padding(bottom = 7.dp), color = Ink.Surface, shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.padding(12.dp)) {
             val target = params?.string("target")
@@ -620,4 +624,46 @@ private fun durationText(millis: Long): String {
             }
         }
     }
+}
+
+@Composable private fun QuestionCard(request: JSONObject, vm: MobileViewModel) {
+    val questions = request.optJSONObject("params")?.optJSONArray("questions").objects()
+    var editing by rememberSaveable(request.optString("id")) { mutableStateOf(false) }
+    val answers = remember(request.optString("id")) { mutableStateMapOf<String, String>() }
+    Button(onClick = { editing = true }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (questions.size == 1) "Responder pergunta do Codex" else "Responder perguntas do Codex")
+    }
+    if (editing) AlertDialog(
+        onDismissRequest = { editing = false },
+        title = { Text("Perguntas do Codex") },
+        text = {
+            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+                questions.forEach { question ->
+                    val id = question.optString("id")
+                    val options = question.optJSONArray("options").objects()
+                    Text(question.optString("question"), style = MaterialTheme.typography.titleSmall)
+                    options.forEach { option ->
+                        val label = option.optString("label")
+                        Row(Modifier.fillMaxWidth().clickable { answers[id] = label }, verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(answers[id] == label, onClick = null, modifier = Modifier.padding(8.dp))
+                            Column(Modifier.padding(8.dp)) {
+                                Text(label)
+                                option.string("description")?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            }
+                        }
+                    }
+                    if (options.isEmpty() || question.optBoolean("isOther")) OutlinedTextField(
+                        value = answers[id].orEmpty(), onValueChange = { answers[id] = it.take(4000) },
+                        label = { Text("Resposta") }, modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = questions.all { !answers[it.optString("id")].isNullOrBlank() },
+                onClick = { vm.answerQuestion(request, answers.toMap()); editing = false }) { Text("Enviar respostas") }
+        },
+        dismissButton = { TextButton(onClick = { vm.answerQuestion(request, null); editing = false }) { Text("Pular") } }
+    )
 }

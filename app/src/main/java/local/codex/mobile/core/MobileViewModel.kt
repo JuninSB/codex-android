@@ -417,6 +417,14 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
 
     fun mediaUrl(path: String): String? = if (state.value.connected) client.mediaUrl(path) else null
 
+    suspend fun download(path: String, output: java.io.OutputStream) = client.download(path, output)
+
+    fun answerQuestion(request: JSONObject, answers: Map<String, String>?) = work(true) {
+        client.post("answer", obj("chat" to request.getString("chatId"), "id" to request.get("id"),
+            "skip" to (answers == null), "answers" to answers?.let { JSONObject(it) }))
+        refresh()
+    }
+
     fun stopTool(id: String, environment: String?) = work {
         val chat = state.value.active ?: return@work
         if (environment == "Ubuntu · Credencial" || environment == "ADB shell") {
@@ -536,6 +544,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
                 Regex("""/goal(?:\s+(?:pause|resume|clear))?""").matches(queued.text.trim())
             (!snapshot.vaultExists || snapshot.vaultUnlocked || mentionedAliases(queued.text).isEmpty()) &&
                 queued.error == null && (goalControl ||
+                    (queued.attachments.length() == 0 && !queued.text.trimStart().startsWith("/goal") && mentionedAliases(queued.text).isEmpty()) ||
                     snapshot.chats.none { it.string("id") == queued.chat && it.optBoolean("running") })
         } ?: return
         mutable.update { it.copy(sending = entry.id) }
