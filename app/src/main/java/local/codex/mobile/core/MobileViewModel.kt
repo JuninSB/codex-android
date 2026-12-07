@@ -99,6 +99,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
     private var nextSnapshot = 0
     private var lastVersion = -1
     private var lastChat: String? = null
+    private var restoredLastChat = false
     private val chatCache = mutableMapOf<String, JSONObject>()
     private val drafts = mutableMapOf<String?, Pair<String, List<Attachment>>>()
     private val catalogPrefs = application.getSharedPreferences("codex-mobile-catalog", 0)
@@ -261,9 +262,22 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
             catalogFingerprint = catalog
             catalogPrefs.edit().putString("titles", catalog).apply()
         }
+        val resumeId = if (!restoredLastChat && current == null) {
+            prefs.getString("last-active-chat", null)
+                ?.takeIf { id -> titles.any { it.string("id") == id && !it.optBoolean("archived") } }
+                ?: titles.firstOrNull { !it.optBoolean("archived") }?.string("id")
+        } else null
+        restoredLastChat = true
         mutable.update {
-            it.copy(chat = selectedChat, chats = titles, syncingChat = false,
+            it.copy(active = resumeId ?: it.active,
+                chat = if (resumeId == null) selectedChat else chatCache[resumeId], chats = titles,
+                syncingChat = resumeId != null,
                 approvals = data.optJSONArray("approvals").objects())
+        }
+        if (resumeId != null) {
+            lastVersion = -1
+            lastChat = null
+            refresh()
         }
     }
 
@@ -303,6 +317,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
     private fun switch(id: String?) {
         val current = state.value
         if (id == current.active) return
+        if (id != null) prefs.edit().putString("last-active-chat", id).apply()
         drafts[current.active] = current.prompt to current.attachments
         val draft = drafts[id]
         mutable.update {
@@ -326,6 +341,12 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
     fun select(id: String) {
         switch(id)
         if (state.value.connected) work { refresh() }
+    }
+    fun resumeLastChat() {
+        val saved = prefs.getString("last-active-chat", null)
+            ?.takeIf { id -> state.value.chats.any { it.string("id") == id && !it.optBoolean("archived") } }
+            ?: state.value.chats.firstOrNull { !it.optBoolean("archived") }?.string("id")
+        saved?.let(::select)
     }
     fun newChat() = switch(null)
 

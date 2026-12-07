@@ -88,6 +88,7 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
     configure: () -> Unit,
     reconnect: () -> Unit,
     openAttachments: () -> Unit,
+    resumeLastChat: () -> Unit,
     messageTarget: Int?,
     onMessageOpened: () -> Unit
 ) {
@@ -108,8 +109,7 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
         keyboard?.hide()
     }
     val ready = state.connected && state.accountLoaded && state.account != null
-    val loading = state.running || state.busy || state.syncingChat || state.startup != null ||
-        (state.connected && !state.accountLoaded)
+    val loading = state.running || state.busy
     val lastMessage = messages.lastOrNull()
     val activeCommand = if (state.running) messages.lastOrNull {
         it.string("type") == "command" && it.string("environment") !in setOf("Controle do dispositivo", "ADB shell") && it.string("status") in setOf("inProgress", "in_progress", null)
@@ -199,7 +199,7 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                         DropdownMenuItem(
                             text = { Column {
                                 Text("Modo YOLO")
-                                Text("Executa comandos no Ubuntu e ADB sem confirmação", color = Ink.Muted,
+                                Text("Executa comandos no Ubuntu, ADB e Termux sem confirmação", color = Ink.Muted,
                                     style = MaterialTheme.typography.bodySmall)
                             } },
                             trailingIcon = { Switch(checked = state.yolo, onCheckedChange = null) },
@@ -261,6 +261,19 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                             Box(Modifier.fillMaxWidth(if (line == 2) .58f else .87f).height(9.dp)
                                 .background(Ink.Surface, RoundedCornerShape(6.dp)))
                         }
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("O que vamos construir?", style = MaterialTheme.typography.headlineSmall)
+                    Text("Descreva a tarefa ou anexe arquivos para começar.", color = Ink.Muted,
+                        style = MaterialTheme.typography.bodyLarge)
+                    if (state.chats.any { !it.optBoolean("archived") }) {
+                        TextButton(onClick = resumeLastChat) { Text("Retomar último chat") }
                     }
                 }
             }

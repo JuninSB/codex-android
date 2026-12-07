@@ -202,6 +202,7 @@ import org.json.JSONObject
         listOf(
             Triple("files", "Arquivos", R.drawable.symbol_attach_file),
             Triple("images", "Imagens", R.drawable.symbol_image),
+            Triple("camera", "Tirar foto", R.drawable.symbol_camera),
             Triple("directories", "Pastas", R.drawable.symbol_folder_open)
         ).forEach { (mode, label, icon) ->
             ListItem(
@@ -328,7 +329,8 @@ import org.json.JSONObject
             if (project) resolved?.let { vm.chooseFolder(it, back) }
             else if (mentionDirectory) resolved?.let { vm.attach(listOf(it), back) }
             else vm.attach(selected, back)
-        }, enabled = (if (project || mentionDirectory) resolved != null else selected.isNotEmpty()) && !state.busy && !state.running,
+        }, enabled = (if (project || mentionDirectory) resolved != null else selected.isNotEmpty()) &&
+            !state.busy && (!project || !state.running),
             modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(min = 48.dp)) {
             Text(if (project) "Usar esta pasta" else if (mentionDirectory) "Mencionar esta pasta" else "Anexar (${selected.size})")
         }

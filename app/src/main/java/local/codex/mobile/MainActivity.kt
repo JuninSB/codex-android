@@ -5,9 +5,11 @@ import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings as AndroidSettings
 import android.widget.Toast
 import android.view.WindowManager
@@ -104,6 +106,46 @@ class MainActivity : ComponentActivity() {
                     onDispose { Shizuku.removeRequestPermissionResultListener(listener) }
                 }
                 var background by remember { mutableStateOf(prefs.getBoolean("background", false)) }
+                var pendingCamera by remember { mutableStateOf<Pair<Uri, String>?>(null) }
+                val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+                    val pending = pendingCamera
+                    pendingCamera = null
+                    if (pending == null) return@rememberLauncherForActivityResult
+                    val (uri, expectedPath) = pending
+                    if (saved) {
+                        runCatching {
+                            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+                            val actualPath = contentResolver.query(uri, arrayOf(MediaStore.Images.Media.DATA), null, null, null)
+                                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                                ?.takeIf { it.isNotBlank() } ?: expectedPath
+                            vm.attach(listOf(actualPath)) { modal = null }
+                        }.onFailure {
+                            contentResolver.delete(uri, null, null)
+                            vm.report(it.message ?: "Não foi possível anexar a foto.")
+                        }
+                    } else contentResolver.delete(uri, null, null)
+                }
+                val capturePhoto: () -> Unit = {
+                    val name = "Codex-${java.util.UUID.randomUUID()}.jpg"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Codex Mobile")
+                        if (android.os.Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri == null) vm.report("Não foi possível preparar a câmera.")
+                    else {
+                        val path = Environment.getExternalStorageDirectory().absolutePath + "/Pictures/Codex Mobile/" + name
+                        pendingCamera = uri to path
+                        modal = null
+                        runCatching { takePicture.launch(uri) }.onFailure {
+                            pendingCamera = null
+                            contentResolver.delete(uri, null, null)
+                            vm.report("Não foi possível abrir a câmera.")
+                        }
+                    }
+                }
                 val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                     if (!granted) vm.report("Ative notificações do Codex Mobile para acompanhar o serviço.")
                 }
@@ -299,7 +341,8 @@ class MainActivity : ComponentActivity() {
                                                 { nav.navigate("credentials") },
                                                 { modal = "configure" },
                                                 vm::start,
-                                                { modal = "attachments" }, messageTarget, { messageTarget = null })
+                                                { modal = "attachments" }, vm::resumeLastChat,
+                                                messageTarget, { messageTarget = null })
                                         }
                                         val drawerWidth = minOf(318.dp, maxWidth * .84f)
                                         if (compact) ModalNavigationDrawer(drawerState = drawer, drawerContent = {
@@ -341,10 +384,13 @@ class MainActivity : ComponentActivity() {
                                     vm.configure(model, effort) { modal = null }
                                 }
                                 "attachments" -> AttachmentSheet({ modal = null }) { mode ->
-                                    modal = if (mode == "images") "media" else null
-                                    if (mode != "images") nav.navigate("explorer/$mode")
+                                    when (mode) {
+                                        "images" -> modal = "media"
+                                        "camera" -> capturePhoto()
+                                        else -> { modal = null; nav.navigate("explorer/$mode") }
+                                    }
                                 }
-                                "media" -> MediaPicker(granted, state.busy || state.running, { modal = null }, askGrant) { paths ->
+                                "media" -> MediaPicker(granted, state.busy, { modal = null }, askGrant) { paths ->
                                     vm.attach(paths) { modal = null }
                                 }
                             }
