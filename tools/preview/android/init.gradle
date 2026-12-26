@@ -1,0 +1,29 @@
+// Optional Robolectric suite, kept out of the normal Android and release builds.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.pluginManager.withPlugin('com.android.application') {
+        def work = project.rootProject.file('.build/android-sim')
+        def fixtures = project.rootProject.file('.build/preview')
+        def sources = project.rootProject.file('tools/preview/android')
+        project.android.sourceSets.test.java.srcDir(sources)
+        project.android.testOptions.unitTests.includeAndroidResources = true
+        project.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.18.1')
+        def generate = project.tasks.register('preparePreviewData', Exec) {
+            doFirst { fixtures.mkdirs(); work.mkdirs() }
+            workingDir fixtures
+            commandLine 'python3', new File(sources.parentFile, 'fixtures.py')
+        }
+        project.tasks.withType(Test).configureEach {
+            dependsOn generate
+            workingDir work
+            maxParallelForks = 1
+            maxHeapSize = '740m'
+            environment = environment.findAll { k, v ->
+                !(k in ['ANDROID_ROOT', 'ANDROID_I18N_ROOT', 'ANDROID_TZDATA_ROOT',
+                        'ANDROID_DATA', 'ICU_DATA', 'ANDROID_RUNTIME_ROOT'])
+            }
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+            outputs.upToDateWhen { false }
+        }
+    }
+}

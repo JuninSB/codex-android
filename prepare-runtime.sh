@@ -13,26 +13,30 @@ fetch() {
 }
 fetch https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz "$cache/ubuntu.tar.gz"
 fetch https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-arm64.tar.xz "$cache/node.tar.xz"
-fetch https://registry.npmjs.org/@openai/codex/-/codex-0.167.1-linux-arm64.tgz "$cache/codex.tgz"
+codex_version=0.177.3
+codex_archive="$cache/codex-$codex_version-linux-arm64.tgz"
+tools_archive="$cache/tools-codex-$codex_version.tar.gz"
+fetch "https://registry.npmjs.org/@openai/codex/-/codex-$codex_version-linux-arm64.tgz" "$codex_archive"
 
-if [[ ! -s "$cache/tools.tar.gz" ]]; then
+if [[ ! -s "$tools_archive" ]]; then
     stage="$(mktemp -d "$cache/package.XXXXXX")"
     mkdir -p "$stage/root/opt/node" "$stage/root/opt/codex"
     tar -xJf "$cache/node.tar.xz" -C "$stage/root/opt/node" --strip-components=1 \
         node-v24.15.0-linux-arm64/bin node-v24.15.0-linux-arm64/lib \
         node-v24.15.0-linux-arm64/LICENSE
-    tar -xzf "$cache/codex.tgz" -C "$stage/root/opt/codex" --strip-components=3 \
+    tar -xzf "$codex_archive" -C "$stage/root/opt/codex" --strip-components=3 \
         package/vendor/aarch64-unknown-linux-musl/bin \
         package/vendor/aarch64-unknown-linux-musl/codex-path \
         package/vendor/aarch64-unknown-linux-musl/codex-resources/bwrap
-    tar -czf "$cache/tools.tar.gz.part" -C "$stage/root" opt
-    mv "$cache/tools.tar.gz.part" "$cache/tools.tar.gz"
+    tar -czf "$tools_archive.part" -C "$stage/root" opt
+    mv "$tools_archive.part" "$tools_archive"
 fi
 
 fetch https://curl.se/ca/cacert.pem "$cache/ca-certificates.crt"
 cp "$cache/ubuntu.tar.gz" "$output/assets/ubuntu.tgz"
-cp "$cache/tools.tar.gz" "$output/assets/tools.tgz"
+cp "$tools_archive" "$output/assets/tools.tgz"
 cp "$cache/ca-certificates.crt" server.mjs "$output/assets/"
+bash ./prepare-context-mode.sh
 bash ./build-chatstore.sh
 termux_repo=https://packages.termux.dev/apt/termux-main/pool/main
 fetch "$termux_repo/p/proot/proot_5.1.107.102_aarch64.deb" "$cache/packages/proot.deb"

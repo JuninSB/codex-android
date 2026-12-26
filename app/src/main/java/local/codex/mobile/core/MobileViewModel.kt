@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -99,10 +101,12 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
     private var nextSnapshot = 0
     private var lastVersion = -1
     private var lastChat: String? = null
+    private val yoloSync = Mutex()
     private var restoredLastChat = false
     private val chatCache = mutableMapOf<String, JSONObject>()
     private val drafts = mutableMapOf<String?, Pair<String, List<Attachment>>>()
     private val catalogPrefs = application.getSharedPreferences("codex-mobile-catalog", 0)
+    private var catalogVersion = -1L
     private var catalogFingerprint: String? = null
 
     init {
@@ -122,11 +126,52 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         return client.get("search", mapOf("q" to query)).optJSONArray("results").objects()
     }
 
+    val contextModeEnabled get() = runtime.contextModeEnabled
+    suspend fun integrations(chat: String?): JSONObject =
+        client.get("integrations", chat?.let { mapOf("chat" to it) }.orEmpty())
+    suspend fun toggleSkill(chat: String?, path: String, enabled: Boolean) {
+        client.post("skill", obj("chat" to chat, "path" to path, "enabled" to enabled))
+    }
+    suspend fun contextStats(chat: String): String =
+        client.post("context-stats", obj("chat" to chat)).getString("report")
+
+    fun compact(chat: String) = work(true) {
+        client.post("compact", obj("chat" to chat))
+        refresh()
+    }
+
+    fun setContextMode(enabled: Boolean) {
+        if (state.value.busy || state.value.chats.any { it.optBoolean("running") } || state.value.queue.isNotEmpty()) {
+            report("Aguarde a conclusão das tarefas e mensagens pendentes.")
+            return
+        }
+        viewModelScope.launch {
+            mutable.update { it.copy(busy = true, connected = false) }
+            lifecycle?.cancel()
+            lifecycle?.join()
+            try {
+                client = runtime.setContextMode(enabled) { progress -> mutable.update { it.copy(startup = progress) } }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                report(error.message ?: "Erro ao configurar o Context Mode.")
+            } finally {
+                mutable.update { it.copy(busy = false, startup = null) }
+                start()
+            }
+        }
+    }
+
     fun setYolo(enabled: Boolean) {
         prefs.edit().putBoolean("yolo", enabled).apply()
         mutable.update { it.copy(yolo = enabled) }
+        if (state.value.connected) work { syncYolo() }
     }
 
+    private suspend fun syncYolo() = yoloSync.withLock {
+        client.post("yolo", obj("enabled" to state.value.yolo))
+    }
+
+    var foreground = true
     fun ensureStarted() {
         if (lifecycle == null) start()
     }
@@ -139,6 +184,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
                 try {
                     mutable.update { it.copy(connected = false) }
                     client = runtime.start { message -> mutable.update { it.copy(startup = message) } }
+                    syncYolo()
                     lastVersion = -1
                     mutable.update { it.copy(startup = null, connected = true, connectionError = null) }
                     kotlinx.coroutines.coroutineScope {
@@ -154,7 +200,12 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
                         mutable.update { it.copy(networkAvailable = online) }
                         if (state.value.login != null) refreshAccount()
                         if (online) flushQueue()
-                        delay(if (state.value.running) 350 else 1100)
+                        delay(when {
+                            state.value.running && foreground -> 230L
+                            state.value.chats.any { it.optBoolean("running") } -> 600L
+                            foreground || state.value.login != null -> 1400L
+                            else -> 5000L
+                        })
                         refresh()
                     }
                 } catch (error: Exception) {
@@ -175,6 +226,30 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         start()
     }
 
+    fun repairEnvironment() {
+        if (state.value.busy || state.value.chats.any { it.optBoolean("running") } || state.value.queue.isNotEmpty()) {
+            report("Aguarde as tarefas e mensagens pendentes antes de reparar.")
+            return
+        }
+        viewModelScope.launch {
+            mutable.update { it.copy(busy = true, connectionError = null) }
+            lifecycle?.cancel()
+            lifecycle?.join()
+            lifecycle = null
+            try {
+                mutable.update { it.copy(connected = false, startup = StartupProgress("Reparando ambiente…", "Preparando o Ubuntu.")) }
+                runtime.repair { progress -> mutable.update { it.copy(startup = progress) } }
+                mutable.update { it.copy(error = "Ambiente reparado. O Ubuntu anterior foi preservado como backup.") }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                mutable.update { it.copy(error = error.message ?: "Não foi possível reparar o ambiente.") }
+            } finally {
+                mutable.update { it.copy(busy = false, startup = null) }
+                start()
+            }
+        }
+    }
+
     private suspend fun refresh() {
         val current = state.value.active
         val sequence = ++nextSnapshot
@@ -182,6 +257,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
             current?.let { put("chat", it) }
             if (current == lastChat && lastVersion >= 0 && (current == null || chatCache.containsKey(current))) {
                 put("since", lastVersion.toString())
+                if (catalogVersion >= 0) put("catalog", catalogVersion.toString())
             }
         }
         val data = client.get("state", query)
@@ -193,6 +269,14 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
                 if (androidInFlight.add(id)) work {
                     try { executeAndroid(chat, id, automatic = true) }
                     finally { androidInFlight.remove(id) }
+                }
+            }
+        }
+        if (current != null && preview?.chat == current) {
+            for (request in data.optJSONArray("approvals").objects()) {
+                val id = request.optString("id")
+                if (request.optJSONObject("params")?.string("target") == "Prévia local" && androidInFlight.add(id)) work {
+                    try { executeAndroid(current, id) } finally { androidInFlight.remove(id) }
                 }
             }
         }
@@ -246,21 +330,24 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         if (current != null && selectedChat != null) {
             chatCache.remove(current)
             chatCache[current] = selectedChat
-            if (chatCache.size > 6) chatCache.remove(chatCache.keys.first())
+            if (chatCache.size > 3) chatCache.remove(chatCache.keys.first())
         }
-        val titles = data.optJSONArray("chats").objects()
+        catalogVersion = data.optLong("catalogVersion", -1L)
+        val titles = if (data.has("chats")) data.optJSONArray("chats").objects() else state.value.chats
         val controlling = deviceSession != null && activeDeviceTurnChat == deviceSession && titles.any {
             it.optString("id") == deviceSession && it.optBoolean("running")
         }
         if (!controlling) activeDeviceTurnChat = null
         DeviceControlService.setOverlay(controlling)
-        val catalog = JSONArray(titles.map { row ->
-            obj("id" to row.optString("id"), "title" to row.optString("title"),
-                "pinned" to row.optBoolean("pinned"), "archived" to row.optBoolean("archived"))
-        }).toString()
-        if (catalog != catalogFingerprint) {
-            catalogFingerprint = catalog
-            catalogPrefs.edit().putString("titles", catalog).apply()
+        if (data.has("chats")) {
+            val catalog = JSONArray(titles.map { row ->
+                obj("id" to row.optString("id"), "title" to row.optString("title"),
+                    "pinned" to row.optBoolean("pinned"), "archived" to row.optBoolean("archived"))
+            }).toString()
+            if (catalog != catalogFingerprint) {
+                catalogFingerprint = catalog
+                catalogPrefs.edit().putString("titles", catalog).apply()
+            }
         }
         val resumeId = if (!restoredLastChat && current == null) {
             prefs.getString("last-active-chat", null)
@@ -573,7 +660,7 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
             if (entry.createChat) client.post("new", newChatOptions(id = entry.chat))
             val aliases = mentionedAliases(entry.text)
             val metadata = vaultSession?.entries.orEmpty().filter { it.label.name in aliases }.map(Credential::metadata)
-            client.post("send", entry.json().put("requestId", entry.id).put("credentialMetadata", JSONArray(metadata)))
+            client.post("send", entry.json().put("yolo", state.value.yolo).put("requestId", entry.id).put("credentialMetadata", JSONArray(metadata)))
             updateQueue(state.value.queue.filterNot { it.id == entry.id })
         } catch (error: CodexHttpException) {
             if (error.status == 409) return
@@ -706,12 +793,17 @@ internal class MobileViewModel(application: Application) : AndroidViewModel(appl
         refresh()
     }
 
+    var preview: ProjectBrowser? = null
+
     private suspend fun executeAndroid(chat: String, id: String, automatic: Boolean = false) {
         val connection = client
         val request = connection.post("android/start", obj("chat" to chat, "id" to id, "automatic" to automatic))
         val target = request.getString("target")
         val result = try {
-            if (target == "Controle do dispositivo") {
+            if (target == "Prévia local") {
+                val browser = checkNotNull(preview?.takeIf { it.chat == chat }) { "Prévia encerrada." }
+                browser.perform(JSONObject(request.getString("command")))
+            } else if (target == "Controle do dispositivo") {
                 check(DeviceControlSession.chat == chat) { "Sessão de controle encerrada." }
                 activeDeviceTurnChat = chat
                 DeviceControlService.setOverlay(true)

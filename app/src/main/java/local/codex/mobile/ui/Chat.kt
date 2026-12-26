@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.horizontalScroll
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,15 +63,15 @@ internal fun effortName(name: String?) = when (name) {
 private sealed interface ChatRow {
     val key: String
     data class Message(val value: JSONObject) : ChatRow { override val key = value.optString("id") }
-    data class DeviceActions(val entries: List<JSONObject>) : ChatRow { override val key = "device-" + entries.first().optString("id") }
+    data class Activities(val entries: List<JSONObject>) : ChatRow { override val key = "device-" + entries.first().optString("id") }
 }
 
-private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
+private fun groupActivities(messages: List<JSONObject>): List<ChatRow> {
     val result = mutableListOf<ChatRow>()
     val group = mutableListOf<JSONObject>()
-    fun flush() { if (group.isNotEmpty()) { result.add(ChatRow.DeviceActions(group.toList())); group.clear() } }
+    fun flush() { if (group.isNotEmpty()) { result.add(ChatRow.Activities(group.toList())); group.clear() } }
     for (entry in messages) {
-        if (entry.optString("type") == "command" && entry.optString("environment") in setOf("Controle do dispositivo", "ADB shell")) group.add(entry)
+        if (entry.optString("type") == "command") group.add(entry)
         else { flush(); result.add(ChatRow.Message(entry)) }
     }
     flush()
@@ -93,11 +95,23 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
     onMessageOpened: () -> Unit
 ) {
     val chat = state.chat
+    var panel by remember(state.active) { mutableStateOf<String?>(null) }
+    val browserCall = state.approvals.firstOrNull { it.optJSONObject("params")?.string("target") == "Prévia local" }
     val title = chat?.string("title") ?: "Nova conversa"
     val model = chat?.string("model") ?: if (state.active == null) state.preferredModel else null
     val displayModel = state.catalog.firstOrNull { it.string("model") == model }?.string("displayName") ?: model
     val messages = remember(chat) { chat?.optJSONArray("messages").objects() }
-    val rows = remember(messages) { groupDeviceActions(messages) }
+    val rows = remember(messages) { groupActivities(messages) }
+    val commands = remember(messages) { messages.filter { it.string("type") == "command" } }
+    when (panel) {
+        "tools" -> IntegrationsSheet(state, vm) { panel = null }
+        "activities" -> ActivitySheet(commands, vm::stopTool) { panel = null }
+        "browser" -> state.active?.let { id ->
+            val address = runCatching { JSONObject(browserCall?.getJSONObject("params")?.getString("command") ?: "{}").string("url") }.getOrNull()
+            ProjectPreview(id, vm, address) { panel = null }
+        }
+    }
+    val scope = rememberCoroutineScope()
     val pending = state.queue.filter { entry ->
         entry.chat == state.active && messages.none { it.optString("id") == entry.id && entry.error == null }
     }
@@ -111,8 +125,8 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
     val ready = state.connected && state.accountLoaded && state.account != null
     val loading = state.running || state.busy
     val lastMessage = messages.lastOrNull()
-    val activeCommand = if (state.running) messages.lastOrNull {
-        it.string("type") == "command" && it.string("environment") !in setOf("Controle do dispositivo", "ADB shell") && it.string("status") in setOf("inProgress", "in_progress", null)
+    val activeCommand = if (state.running) commands.lastOrNull {
+        it.string("environment") !in setOf("Controle do dispositivo", "ADB shell") && it.executing()
     } else null
     var pinned by remember(state.active) { mutableStateOf(true) }
     var highlighted by remember(state.active) { mutableStateOf<String?>(null) }
@@ -143,29 +157,30 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
             if (scrolling) pinned = !canScroll
         }
     }
-    LaunchedEffect(state.active, rows.size, pending.size, lastMessage?.toString()) {
-        if (pinned && rows.size + pending.size > 0) list.scrollToItem(rows.size + pending.size - 1)
+    LaunchedEffect(state.active, rows.size, pending.size, lastMessage) {
+        if (pinned && rows.size + pending.size > 0) list.scrollToItem(rows.size + pending.size - 1, 1000000)
     }
 
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (compact) ControlButton(R.drawable.symbol_menu, "Conversas") { dismissInput(); openDrawer() }
-                Column(Modifier.weight(1f)) {
-                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Row(
-                        Modifier.heightIn(min = 27.dp).clickable { dismissInput(); openFolders() },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Symbol(R.drawable.symbol_folder, null, Modifier.size(17.dp), Ink.Muted)
-                        Text(projectName(chat?.string("cwd")), color = Ink.Muted, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                Column(Modifier.weight(1f).clickable(enabled = ready && !loading) { dismissInput(); configure() }
+                    .heightIn(min = 48.dp), verticalArrangement = Arrangement.Center) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(displayModel ?: "Codex", Modifier.weight(1f, fill = false), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                        Symbol(R.drawable.symbol_expand_more, "Modelo e esforço", Modifier.size(18.dp), Ink.Muted)
                     }
+                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Ink.Muted,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                IconButton(onClick = { dismissInput(); openFolders() }) {
+                    Symbol(R.drawable.symbol_folder, "Abrir " + projectName(chat?.string("cwd")))
                 }
                 var menuOpen by remember { mutableStateOf(false) }
                 Box {
@@ -175,16 +190,15 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false },
                         modifier = Modifier.border(1.dp, Ink.Contour, RoundedCornerShape(14.dp))) {
-                        val effort = chat?.string("effort")?.let(::effortName)
-                        DropdownMenuItem(
-                            text = { Column {
-                                Text("Modelo e esforço")
-                                val details = listOfNotNull(displayModel, effort).joinToString(" · ")
-                                if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall, color = Ink.Muted)
-                            } },
-                            enabled = !state.running && !state.busy,
+                        DropdownMenuItem(text = { Text("Atividades e terminal") }, enabled = commands.isNotEmpty(),
+                            leadingIcon = { Symbol(R.drawable.symbol_terminal, null) },
+                            onClick = { menuOpen = false; panel = "activities" })
+                        DropdownMenuItem(text = { Text("Prévia local") }, enabled = state.active != null,
+                            leadingIcon = { Symbol(R.drawable.symbol_code, null) },
+                            onClick = { menuOpen = false; panel = "browser" })
+                        DropdownMenuItem(text = { Text("MCP e skills") },
                             leadingIcon = { Symbol(R.drawable.symbol_tune, null) },
-                            onClick = { menuOpen = false; configure() })
+                            onClick = { menuOpen = false; panel = "tools" })
                         HorizontalDivider(color = Ink.Divider)
                         DropdownMenuItem(text = { Text("Abrir pasta atual") },
                             leadingIcon = { Symbol(R.drawable.symbol_folder_open, null) },
@@ -223,7 +237,7 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                items(rows, key = { it.key }) { row ->
+                items(rows, key = { it.key }, contentType = { if (it is ChatRow.Message) it.value.string("type") else "activity" }) { row ->
                     when (row) {
                         is ChatRow.Message -> {
                             val highlight by animateColorAsState(
@@ -231,8 +245,9 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                                 else androidx.compose.ui.graphics.Color.Transparent, label = "Mensagem referenciada")
                             Box(Modifier.fillMaxWidth().background(highlight, RoundedCornerShape(18.dp))) { Message(row.value, vm::stopTool, vm::prompt) }
                         }
-                        is ChatRow.DeviceActions -> DeviceActionGroup(row.entries,
-                            state.running && rows.lastOrNull()?.key == row.key, vm::stopTool)
+                        is ChatRow.Activities -> if (row.entries.all { it.string("environment") == "Controle do dispositivo" })
+                            DeviceActionGroup(row.entries, state.running && row.entries.any { it.executing() }, vm::stopTool)
+                        else ActivityGroup(row.entries, state.running, vm::stopTool)
                     }
                 }
                 items(pending, key = { "queued-" + it.id }) { entry ->
@@ -269,14 +284,20 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("O que vamos construir?", style = MaterialTheme.typography.headlineSmall)
-                    Text("Descreva a tarefa ou anexe arquivos para começar.", color = Ink.Muted,
-                        style = MaterialTheme.typography.bodyLarge)
+                    androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.ic_codex_official),
+                        contentDescription = null, modifier = Modifier.size(52.dp))
+                    Text("O que vamos construir?", textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.headlineMedium)
+                    Text(projectName(chat?.string("cwd")), Modifier.clickable { openFolders() }.padding(8.dp),
+                        color = Ink.Muted, style = MaterialTheme.typography.bodyLarge)
                     if (state.chats.any { !it.optBoolean("archived") }) {
-                        TextButton(onClick = resumeLastChat) { Text("Retomar último chat") }
+                        TextButton(onClick = resumeLastChat) { Text("Retomar último chat", color = Ink.Link) }
                     }
                 }
             }
+            if (!pinned && rows.isNotEmpty()) FilledTonalIconButton(
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                onClick = { scope.launch { list.scrollToItem(rows.size + pending.size - 1, 1000000); pinned = true } }
+            ) { Symbol(R.drawable.symbol_arrow_upward, "Ir ao fim", Modifier.rotate(180f)) }
         }
         Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 800.dp).fillMaxWidth().padding(horizontal = 12.dp)) {
             state.connectionError?.let { error ->
@@ -297,7 +318,15 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
                     TextButton(onClick = vm::stopDeviceControl) { Text("Encerrar") }
                 }
             }
-            if (ready) for (request in state.approvals.filterNot { it.optBoolean("credential") && state.credentialSessionChat == state.active }) Approval(request, vm)
+            if (ready) for (request in state.approvals.filterNot { it.optBoolean("credential") && state.credentialSessionChat == state.active }) {
+                if (request === browserCall) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Testar projeto local?", Modifier.weight(1f))
+                        TextButton({ vm.approve(request.getString("id"), false) }) { Text("Recusar") }
+                        TextButton({ panel = "browser" }) { Text("Abrir") }
+                    }
+                } else Approval(request, vm)
+            }
             AnimatedVisibility(state.running && activeCommand == null) {
                 Text("Codex trabalhando…", Modifier.padding(start = 10.dp, bottom = 6.dp),
                     color = Ink.Muted, style = MaterialTheme.typography.bodyMedium)
@@ -324,14 +353,14 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
 ) {
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 10.dp),
-        color = Ink.Control, shape = RoundedCornerShape(25.dp),
+        color = Ink.Surface, shape = RoundedCornerShape(28.dp),
         border = BorderStroke(1.dp, Ink.Contour)
     ) {
         Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-            for (attachment in state.attachments) {
-                Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (state.attachments.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                for (attachment in state.attachments) Row(Modifier.widthIn(max = 230.dp).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Symbol(R.drawable.symbol_attach_file, null, color = Ink.Muted)
-                    Text(attachment.name, Modifier.weight(1f).padding(start = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(attachment.name, Modifier.weight(1f, fill = false).padding(start = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     IconButton(onClick = { vm.remove(attachment) }) { Symbol(R.drawable.symbol_close, "Remover anexo") }
                 }
             }
@@ -364,7 +393,7 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
     var acquired by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     val field = modifier.heightIn(min = 42.dp, max = 132.dp)
-    val placeholder = "Escreva para o Codex…"
+    val placeholder = "Mensagem…"
     if (editing) {
         BasicTextField(
             value, onChange,
@@ -404,25 +433,71 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
             MarkdownBody(text, selectable = false)
         }
         "command" -> CommandExecution(message, stop = stop)
-        "diff" -> Column {
-            CodePanel("diff", text)
-            if (message.optBoolean("truncated")) Text("Diff parcial", color = Ink.Muted)
-        }
+        "diff" -> if (text.isNotBlank()) DiffDetails("Alterações do turno", message, text)
         "worked" -> WorkedFooter(message)
+        "compaction" -> {
+            val status = message.string("status")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (status == "running") CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                else Symbol(R.drawable.symbol_description, null, Modifier.size(16.dp), Ink.Muted)
+                Text(when (status) {
+                    "running" -> "Compactando contexto…"
+                    "completed" -> "Contexto compactado"
+                    else -> "Compactação interrompida"
+                }, color = Ink.Muted, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
         "change" -> {
+            val changes = message.optJSONArray("changes").objects()
             val artifacts = LocalArtifactAccess.current
             val uri = LocalUriHandler.current
-            Column {
-                Text("Arquivos alterados", color = Ink.Muted, style = MaterialTheme.typography.bodyMedium)
-                text.lineSequence().filter(String::isNotBlank).forEach { file ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(when(message.string("status")) {
+                    "failed" -> "Falha na edição"
+                    "inProgress" -> "Editando arquivos…"
+                    "declined" -> "Alteração recusada"
+                    else -> "Arquivos alterados"
+                }, color = Ink.Muted, style = MaterialTheme.typography.labelMedium)
+                if (changes.isNotEmpty()) changes.forEach { change ->
+                    val file = change.string("path").orEmpty()
                     val target = artifacts?.resolve(file)
-                    if (target == null) Text(file, color = Ink.Muted, style = MaterialTheme.typography.bodyMedium)
-                    else Text(file, Modifier.clickable { uri.openUri(artifactLink(target)) }.padding(vertical = 5.dp),
-                        color = Ink.Link, style = MaterialTheme.typography.bodyMedium)
+                    DiffDetails(file, change, change.string("diff").orEmpty(),
+                        if (target == null) null else ({ uri.openUri(artifactLink(target)) }))
+                } else text.lineSequence().filter(String::isNotBlank).forEach { file ->
+                    val target = artifacts?.resolve(file)
+                    Text(file, if (target == null) Modifier else Modifier.clickable { uri.openUri(artifactLink(target)) },
+                        color = if (target == null) Ink.Muted else Ink.Link, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
         "notice" -> Text(text, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable private fun DiffDetails(label: String, change: JSONObject, diff: String, openFile: (() -> Unit)? = null) {
+    var expanded by rememberSaveable(label) { mutableStateOf(false) }
+    Column {
+        Row(Modifier.fillMaxWidth().heightIn(min = 46.dp)
+            .clickable(enabled = diff.isNotBlank() || openFile != null) {
+                if (diff.isNotBlank()) expanded = !expanded else openFile?.invoke()
+            }.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Symbol(R.drawable.symbol_description, null, Modifier.size(17.dp), Ink.Muted)
+            Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium)
+            if (change.has("added")) {
+                Text("+${change.optInt("added")}", color = androidx.compose.ui.graphics.Color(0xFF66D68A), style = mono)
+                Text("−${change.optInt("removed")}", color = androidx.compose.ui.graphics.Color(0xFFFF8383), style = mono)
+            }
+            if (diff.isNotBlank()) Symbol(R.drawable.symbol_expand_more, null,
+                Modifier.size(18.dp).rotate(if (expanded) 180f else 0f), Ink.Muted)
+        }
+        if (change.optBoolean("truncated")) Text("Diff parcial", color = Ink.Muted)
+        if (expanded) {
+            CodePanel("diff", diff)
+
+            if (openFile != null) TextButton(onClick = openFile) { Text("Abrir arquivo") }
+        }
     }
 }
 
@@ -449,13 +524,13 @@ private fun groupDeviceActions(messages: List<JSONObject>): List<ChatRow> {
         val bubble: @Composable () -> Unit = {
             Surface(
                 modifier = Modifier.widthIn(max = bubbleWidth),
-                color = MaterialTheme.colorScheme.primaryContainer,
+                color = Ink.Control,
                 shape = RoundedCornerShape(18.dp)
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                     if (text.isNotEmpty()) {
                         if (expanded) MarkdownBody(text, selectable = false)
-                        else Text(preview, style = MaterialTheme.typography.bodyLarge, maxLines = 8,
+                        else Text(preview, style = MaterialTheme.typography.bodyLarge, maxLines = 5,
                             overflow = TextOverflow.Ellipsis, onTextLayout = { overflow = it.hasVisualOverflow })
                     }
                     message.optJSONArray("files")?.let { files ->
@@ -531,7 +606,7 @@ private fun durationText(millis: Long): String {
 
 @Composable private fun MiniShell(command: JSONObject, stop: (String, String?) -> Unit) {
     val latestLines = remember(command) {
-        command.string("output")?.trimEnd()?.lineSequence()?.filter { it.isNotBlank() }
+        command.string("output")?.takeLast(1000)?.trimEnd()?.lineSequence()?.filter { it.isNotBlank() }
             ?.toList()?.takeLast(2)?.joinToString("\n").orEmpty()
     }
     CommandExecution(command, livePreview = latestLines.ifBlank { "Aguardando saída…" }, stop = stop)
@@ -539,8 +614,8 @@ private fun durationText(millis: Long): String {
 }
 
 @Composable internal fun CommandExecution(command: JSONObject, livePreview: String? = null,
-    stop: ((String, String?) -> Unit)? = null) {
-    var expanded by rememberSaveable(command.string("id")) { mutableStateOf(false) }
+    stop: ((String, String?) -> Unit)? = null, initiallyOpen: Boolean = false) {
+    var expanded by rememberSaveable(command.string("id")) { mutableStateOf(initiallyOpen) }
     val rotation by animateFloatAsState(if (expanded) 180f else 0f, label = "output")
     val body = command.string("text").orEmpty()
     val output = command.string("output")
@@ -588,7 +663,7 @@ private fun durationText(millis: Long): String {
                 TextButton(onClick = { stop(command.optString("id"), command.string("environment")) },
                     modifier = Modifier.padding(horizontal = 12.dp)) {
                     Text(if (command.string("environment") in setOf("ADB shell", "Ubuntu · Credencial"))
-                        "Interromper execução" else "Interromper turno")
+                        "Interromper execução" else "Interromper turno", color = Ink.Link)
                 }
             }
             if (!expanded && livePreview != null) {

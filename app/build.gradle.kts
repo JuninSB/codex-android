@@ -11,8 +11,11 @@ android {
         applicationId = "local.codex.mobile"
         minSdk = 30
         targetSdk = 35
-        versionCode = 28
-        versionName = "2.1.24"
+        versionCode = 33
+        versionName = "2.2.1"
+        val codexVersion = rootProject.file("prepare-runtime.sh").readLines()
+            .first { it.startsWith("codex_version=") }.substringAfter('=')
+        buildConfigField("String", "CODEX_RUNTIME_VERSION", "\"$codexVersion\"")
         ndk { abiFilters += "arm64-v8a" }
     }
     flavorDimensions += "deviceControl"
@@ -48,9 +51,17 @@ android {
         }
     }
     buildTypes {
+        debug { applicationIdSuffix = ".dev" }
         release { signingConfig = signingConfigs.getByName("localRelease") }
     }
 }
+
+// Keep the embedded service in sync even when the runtime archives are cached.
+val syncCodexServer by tasks.registering(Copy::class) {
+    from(rootProject.file("server.mjs"))
+    into(rootProject.layout.buildDirectory.dir("runtime/assets"))
+}
+tasks.named("preBuild") { dependsOn(syncCodexServer) }
 
 dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")

@@ -23,14 +23,14 @@ import androidx.compose.ui.unit.sp
 
 internal object Ink {
     val Background = Color(0xFF000000)
-    val Surface = Color(0xFF212121)
-    val Control = Color(0xFF303030)
+    val Surface = Color(0xFF1B1B1D)
+    val Control = Color(0xFF2B2B2E)
     val Elevated = Color(0xFF383838)
-    val Divider = Color(0xFF424242)
+    val Divider = Color(0xFF353538)
     val Contour = Color(0xFF494949)
     val Text = Color(0xFFFAFAFA)
-    val Muted = Color(0xFFAFAFAF)
-    val Accent = Color(0xFF345FE6)
+    val Muted = Color(0xFFACACB4)
+    val Accent = Color(0xFF3563E9)
     val Link = Color(0xFFB6C8FF)
 }
 private val palette = darkColorScheme(
@@ -69,7 +69,7 @@ private val typography = Typography(
 ) {
     OutlinedIconButton(
         onClick = onClick,
-        modifier = Modifier.size(44.dp),
+        modifier = Modifier.size(48.dp),
         border = BorderStroke(1.dp, Ink.Contour),
         colors = IconButtonDefaults.outlinedIconButtonColors(containerColor = Ink.Control)
     ) { Symbol(id, description) }

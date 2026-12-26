@@ -1,19 +1,22 @@
 package local.codex.mobile.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import local.codex.mobile.core.MobileState
+import local.codex.mobile.core.MobileViewModel
 import local.codex.mobile.core.RateWindow
 import local.codex.mobile.core.includedRateMeters
 import local.codex.mobile.core.contextRemaining
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun UsageSheet(state: MobileState, dismiss: () -> Unit) {
+@Composable internal fun UsageSheet(state: MobileState, vm: MobileViewModel, dismiss: () -> Unit) {
     val snapshot = state.rateLimits?.let { limits ->
         limits.optJSONObject("rateLimitsByLimitId")?.optJSONObject("codex")
             ?: limits.optJSONObject("rateLimits")
@@ -37,7 +40,7 @@ import kotlin.math.roundToInt
                 kotlinx.coroutines.delay(1000)
             }
         }
-        Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(15.dp)
         ) {
             Text("Uso restante", style = MaterialTheme.typography.titleLarge)
@@ -66,6 +69,29 @@ import kotlin.math.roundToInt
                             .joinToString(" ") { "${it.first} ${it.second}" }.ifBlank { "0 s" }
                         Text("Renova em $remainingTime", color = Ink.Muted, style = MaterialTheme.typography.bodySmall)
                     }
+                }
+            }
+            if (contextWindow > 0 && contextUsed >= 0) {
+                Text("%,d de %,d tokens usados · percentual com reserva de 12 mil".format(contextUsed, contextWindow), color = Ink.Muted,
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            state.chat?.takeIf { it.has("compactions") }?.let {
+                Text("Compactações registradas · ${it.optInt("compactions")}", color = Ink.Muted,
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            val chatId = state.active
+            if (chatId != null && state.connected && remember(state.connected) { vm.contextModeEnabled }) {
+                var show by remember(chatId) { mutableStateOf(false) }
+                TextButton(onClick = { show = !show }) {
+                    Text(if (show) "Ocultar relatório" else "Ver economia do Context Mode", color = Ink.Link)
+                }
+                if (show) {
+                    val report by produceState<String?>(null, chatId) {
+                        value = try { vm.contextStats(chatId) }
+                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) { e.message ?: "Relatório indisponível." }
+                    }
+                    report?.let { Text(it, style = mono) } ?: LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
             if (state.rateLimitsLoading) LinearProgressIndicator(Modifier.fillMaxWidth())

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile, spawn } from 'node:child_process';
@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+const compress = promisify(gzip);
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const stateDir = process.env.CODEX_MOBILE_STATE || path.join(os.homedir(), '.local/state/codex-mobile');
 const workspace = process.env.CODEX_MOBILE_WORKSPACE || '/sdcard/codex-android/arquivos do chat';
@@ -28,13 +29,17 @@ const chats = new Map();
 const summaries = new Map();
 const loadingChats = new Map();
 const itemVersions = new WeakMap();
+const messageIndexes = new WeakMap();
 let version = 0;
+let catalogVersion = 0;
 function restore(chat) {
   if (chat.deleted) {
     chats.delete(chat.id);
     return;
   }
   chat.running = false;
+  catalogVersion++;
+  chat.compactions = countCompactions(chat);
   if (chat.inFlight || chat.turn) {
     chat.turn = null;
     delete chat.inFlight;
@@ -65,6 +70,7 @@ if (segmentedStore) {
 }
 
 function updateSummary(chat) {
+  catalogVersion++;
   if (chat.deleted) {
     summaries.delete(chat.id);
   } else {
@@ -126,8 +132,19 @@ let child, connecting, sequence = 0;
 const pending = new Map();
 const loaded = new Set();
 const approvals = new Map();
-const buffer = new Map();
+// Stable item lookup for every streaming update, scoped by conversation.
+function messagesById(chat) {
+  let index = messageIndexes.get(chat);
+  if (!index) {
+    index = new Map(chat.messages.map(message => [message.id, message]));
+    messageIndexes.set(chat, index);
+  }
+  return index;
+}
 const androidTools = embedded ? [
+  { type: 'function', name: 'project_browser', description: 'Test a project served at http://127.0.0.1:PORT in Android WebView. Start a dev server first. Use open with url, inspect for visible text, click or fill with a CSS selector, screenshot for a JPEG, or reload. Keep to the approved port. Only available while the user has the preview open.', inputSchema: {
+    type: 'object', properties: { action: { type: 'string', enum: ['open','inspect','click','fill','screenshot','reload'] }, url: {type:'string'}, selector: {type:'string'}, text: {type:'string'} }, required:['action'], additionalProperties:false
+  } },
   { type: 'function', name: 'credential_shell', description: 'Use a named credential. For an HTTPS GET, set command to the HTTPS URL. When the user explicitly asks to save the secret in a file, set command to file: followed by a relative path inside the project, for example file:token.txt. The app requests password approval for the exact destination and creates a new file without overwriting. Never ask to reveal the secret in chat.', inputSchema: {
     type: 'object', properties: { credential: { type: 'string' }, command: { type: 'string' } }, required: ['credential','command'], additionalProperties: false
   } },
@@ -144,7 +161,25 @@ const androidTools = embedded ? [
 if (embedded && !deviceControlEnabled) androidTools.splice(androidTools.findIndex(tool => tool.name === 'device_control'), 1);
 const bridgeCalls = new Map();
 const yoloTurns = new Set();
+let mobileYolo = null;
+const isYolo = chat => embedded && (mobileYolo ?? yoloTurns.has(chat.id));
 const deletionConsent = new Map();
+
+function approveYoloRequests(chatId) {
+  for (const [key, request] of approvals) {
+    if (request.chatId !== chatId) continue;
+    if (request.android && ['ADB shell', 'Termux'].includes(request.params?.target)) {
+      request.automatic = true;
+    } else if (['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'].includes(request.method)) {
+      const result = request.method === 'item/permissions/requestApproval'
+        ? { permissions: request.params.permissions || {}, scope: 'turn' }
+        : { decision: 'accept' };
+      send({ id: request.id, result });
+      approvals.delete(key);
+    }
+  }
+  touch();
+}
 
 function exactDeletionTargets(text) {
   const request = text.match(/^(?:por favor,? +)?(?:apague|apaga|exclua|exclui|remova|remove|delete) +(.+)$/iu);
@@ -206,7 +241,7 @@ function finishBridge(key, result) {
   });
   dynamicResult(request, result.exit === 0 && !result.error,
     [result.exit == null ? null : 'Código de saída: ' + result.exit, output || '(sem saída)'].filter(Boolean).join('\n').slice(0, 105000),
-    call.target === 'Controle do dispositivo'
+    ['Controle do dispositivo', 'Prévia local'].includes(call.target)
       ? [result.image, ...(Array.isArray(result.images) ? result.images.slice(0, 3) : [])]
         .filter(image => typeof image === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(image))
       : []);
@@ -241,14 +276,200 @@ function rpc(method, params = {}) {
   });
 }
 function item(chat, id, type, values) {
-  let message = chat.messages.find(message => message.id === id);
+  const index = messagesById(chat);
+  let message = index.get(id);
   if (!message) {
     message = { id, type };
     chat.messages.push(message);
+    index.set(id, message);
   }
   Object.assign(message, values);
   itemVersions.set(message, version + 1);
   return message;
+}
+function diffStats(diff) {
+  let added = 0, removed = 0, inHunk = false;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) inHunk = false;
+    if (line.startsWith('@@ ')) inHunk = true;
+    else if (inHunk && line.startsWith('+')) added++;
+    else if (inHunk && line.startsWith('-')) removed++;
+  }
+  return { added, removed };
+}
+// Shell redirections and scripts can edit files without emitting fileChange. Only
+// compare small source trees in the app-created project, never arbitrary storage.
+const snapshots = new WeakMap();
+const sourceFile = /\.(?:[cm]?[jt]sx?|css|scss|html?|vue|svelte|kt[s]?|java|xml|py|rs|go|c|h|cpp|hpp|swift|lua|luau|dart|md|sh|rb|php)$/i;
+async function sourceSnapshot(chat) {
+  if (!embedded || !validId(chat.id) || ![workspace, internalWorkspace].some(root => path.join(root, chat.id) === chat.cwd))
+    return;
+  const result = new Map();
+  const pending = [''];
+  const deadline = Date.now() + 180;
+  let remaining = 512 * 1024;
+  let entries = 0;
+  while (pending.length) {
+    const relative = pending.shift();
+    const dir = path.join(chat.cwd, relative);
+    if (await fs.realpath(dir) !== dir) return;
+    const stream = await fs.opendir(dir);
+    for await (const entry of stream) {
+      if (++entries > 256 || Date.now() > deadline) return;
+      if (entry.name.startsWith('.') || /[\n\r]/.test(entry.name)) continue;
+      const name = path.join(relative, entry.name);
+      if (entry.isDirectory() && !/^(node_modules|vendor|build|dist|target|Anexos|out|__pycache__)$/i.test(entry.name)) {
+        if (name.split(path.sep).length <= 4) pending.push(name);
+      }
+      if (!entry.isFile() || chat.credentialFiles?.includes(name) || !sourceFile.test(name) || /secret|password|token|credential|private.?key/i.test(name)) continue;
+      if (result.size >= 64) return;
+      const file = await fs.open(path.join(chat.cwd, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.nlink > 1 || stat.size > Math.min(remaining, 96 * 1024)) return;
+        remaining -= stat.size;
+        const content = Buffer.alloc(stat.size);
+        if ((await file.read(content)).bytesRead !== stat.size || content.includes(0)) return;
+        const text = content.toString('utf8');
+        if (/-----BEGIN .*PRIVATE KEY-----|(?:password|api[_-]?key|secret|access[_-]?token)\s*[:=]/i.test(text)) return;
+        result.set(name, text);
+      } finally { await file.close(); }
+    }
+  }
+  return result;
+}
+
+async function compareSources(chat, before) {
+  const after = await sourceSnapshot(chat);
+  if (!after) return [];
+  const changes = [];
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const original = before.get(name);
+    const edited = after.get(name);
+    if (original === edited) continue;
+    if (original === undefined || edited === undefined) {
+      changes.push({ path: name, diff: edited ?? original, kind: { type: edited === undefined ? 'delete' : 'add' } });
+      continue;
+    }
+    // The Ubuntu base includes diffutils. Use an open descriptor, not a second
+    // path lookup by diff or a temporary copy of the project's contents.
+    const handle = await fs.open(path.join(chat.cwd, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (!(await handle.stat()).isFile()) continue;
+      const diff = await new Promise(resolve => {
+        const child = spawn('/usr/bin/diff', ['-u', '--label', 'a/' + name, '--label', 'b/' + name, '-', '/proc/self/fd/3'],
+          { stdio: ['pipe', 'pipe', 'ignore', handle.fd], timeout: 500 });
+        let output = '';
+        child.once('error', () => resolve(''));
+        child.stdin.on('error', () => {});
+        child.stdout.setEncoding('utf8').on('data', chunk => {
+          output += chunk;
+          if (output.length > 256 * 1024) child.kill();
+        });
+        child.once('close', code => resolve(code === 1 ? output : ''));
+        child.stdin.end(original);
+      });
+      if (diff) changes.push({ path: name, diff, kind: { type: 'update' } });
+    } finally { await handle.close(); }
+  }
+  return changes;
+}
+
+function countCompactions(chat) {
+  return chat.messages.reduce((n, m) => n + Number(m.type === 'compaction' && m.status === 'completed'), 0);
+}
+
+function recordPatch(chat, id, updates, status) {
+  const existing = messagesById(chat).get(id);
+  if (!updates?.length && existing?.changes?.length) {
+    item(chat, id, 'change', { status });
+    return;
+  }
+  // Keep all path/count summaries and cap patch text across the event, not per file.
+  let remaining = 120000;
+  const changes = (updates || []).map(change => {
+    let diff = String(change.diff || '');
+    const kind = change.kind?.type;
+    if (diff && ['add', 'delete'].includes(kind) && !/^@@ -\d+/m.test(diff)) {
+      const lines = diff.replace(/\n$/, '').split('\n');
+      const adding = kind === 'add';
+      diff = [adding ? '@@ -0,0 +1,' + lines.length + ' @@' : '@@ -1,' + lines.length + ' +0,0 @@',
+        ...lines.map(line => (adding ? '+' : '-') + line)].join('\n');
+    }
+    const preview = diff.slice(0, Math.min(remaining, 48000));
+    remaining -= preview.length;
+    return { path: change.path, kind, movePath: change.kind?.move_path ?? change.kind?.movePath,
+      ...diffStats(diff), diff: preview, truncated: preview.length < diff.length };
+  });
+  item(chat, id, 'change', { text: changes.map(change => change.path).join('\n'), changes, status,
+    added: changes.reduce((n, c) => n + c.added, 0), removed: changes.reduce((n, c) => n + c.removed, 0) });
+}
+
+const collaborationTitles = {
+  spawnAgent: 'Iniciar agente', sendInput: 'Enviar instrução', resumeAgent: 'Retomar agente',
+  wait: 'Aguardar agentes', closeAgent: 'Encerrar agente', sendMessage: 'Enviar mensagem',
+  followupTask: 'Continuar tarefa', interruptAgent: 'Interromper agente', listAgents: 'Listar agentes'
+};
+
+function recordActivity(chat, entry, completed) {
+  const previous = messagesById(chat).get(entry.id);
+  const startedAt = entry.startedAtMs ?? previous?.startedAt ?? (completed ? null : Date.now());
+  const durationMs = entry.durationMs ?? (completed && startedAt !== null ?
+    Math.max(0, (entry.completedAtMs ?? Date.now()) - startedAt) : null);
+  const status = entry.status || (completed ? 'completed' : 'inProgress');
+  let environment, text, output = '';
+  if (entry.type === 'mcpToolCall') {
+    environment = 'MCP · ' + entry.server;
+    text = entry.tool;
+    // Never copy arguments, opaque metadata, binary results or image URLs to the history.
+    output = entry.error?.message || '';
+    for (const part of entry.result?.content || []) {
+      if (output.length > 12000) break;
+      if (part?.type === 'text' && typeof part.text === 'string') output += (output ? '\n' : '') + part.text.slice(0, 12001);
+    }
+  } else if (entry.type === 'webSearch') {
+    environment = 'Web';
+    text = entry.query || entry.action?.url || 'Pesquisar';
+  } else if (entry.type === 'subAgentActivity') {
+    environment = 'Subagente';
+    const labels = { started: 'Iniciado', interacted: 'Interação', interrupted: 'Interrompido', completed: 'Concluído' };
+    text = [entry.agentPath, labels[entry.kind] || entry.kind].join(' · ');
+    output = [entry.model, entry.reasoningEffort].filter(Boolean).join(' · ');
+  } else {
+    environment = 'Subagente';
+    text = [collaborationTitles[entry.tool] || entry.tool, entry.model].filter(Boolean).join(' · ');
+    output = (entry.receiverThreadIds || []).map(id => {
+      const state = entry.agentsStates?.[id];
+      return [id, state?.status, state?.message?.slice(0, 4000)].filter(Boolean).join(' · ');
+    }).join('\n');
+  }
+  item(chat, entry.id, 'command', { environment, text, status, durationMs, startedAt,
+    output: output.slice(0, 12000), truncated: output.length > 12000 });
+}
+
+async function discoverSkills(chat, errors) {
+  const result = await rpc('skills/list', { cwds: chat ? [chat.cwd] : [], forceReload: true });
+  return result.data.flatMap(group => {
+    for (const error of group.errors || []) errors.push('Skills · ' + error.message);
+    return group.skills.map(({ name, description, path, enabled, scope }) =>
+      ({ name, description, path, enabled, scope }));
+  });
+}
+async function discoverServers(chat) {
+  const servers = [];
+  let cursor;
+  do {
+    const page = await rpc('mcpServerStatus/list', {
+      ...(chat?.thread && loaded.has(chat.thread) ? { threadId: chat.thread } : {}),
+      detail: 'toolsAndAuthOnly', cursor
+    });
+    for (const server of page.data) servers.push({
+      name: server.name, authStatus: server.authStatus, tools: Object.keys(server.tools || {}).sort(),
+      runtimeStatus: server.runtimeStatus, toolsError: server.toolsError
+    });
+    cursor = page.nextCursor;
+  } while (cursor);
+  return servers;
 }
 function notify({ method, params: p = {}, id }) {
   if (method === 'account/login/completed') {
@@ -259,16 +480,17 @@ function notify({ method, params: p = {}, id }) {
     }
     return;
   }
-  const chat = [...chats.values()].find(chat => chat.thread === p.threadId);
+  const chat = p.threadId && [...chats.values()].find(chat => chat.thread === p.threadId);
   if (id !== undefined) {
     if (method === 'item/tool/call') {
       const credentialCall = p.tool === 'credential_shell';
       const deviceCall = p.tool === 'device_control' || (p.tool === 'adb_shell' &&
         typeof p.arguments?.command === 'string' && p.arguments.command.startsWith('codex-device:'));
       if (deviceCall && !deviceControlEnabled) { dynamicResult(id, false, 'Controle do dispositivo não está disponível nesta edição.'); return; }
-      const target = deviceCall ? 'Controle do dispositivo' : credentialCall ? 'Ubuntu · Credencial' : p.tool === 'adb_shell' ? 'ADB shell' : p.tool === 'termux_shell' ? 'Termux' : null;
+      const browserCall = p.tool === 'project_browser';
+      const target = browserCall ? 'Prévia local' : deviceCall ? 'Controle do dispositivo' : credentialCall ? 'Ubuntu · Credencial' : p.tool === 'adb_shell' ? 'ADB shell' : p.tool === 'termux_shell' ? 'Termux' : null;
       const { cwd, credential } = p.arguments || {};
-      const command = p.tool === 'device_control' ? JSON.stringify(p.arguments || {}) :
+      const command = browserCall || p.tool === 'device_control' ? JSON.stringify(p.arguments || {}) :
         deviceCall ? p.arguments.command.slice('codex-device:'.length) : p.arguments?.command;
       const alias = typeof credential === 'string' ? credential.trim().replace(/^\+/, '').toLowerCase() : '';
       if (!chat?.running || !target || !androidTools.length || typeof command !== 'string' ||
@@ -301,7 +523,7 @@ function notify({ method, params: p = {}, id }) {
       const key = 'android-' + randomUUID();
       const timer = setTimeout(() => finishBridge(key, { error: 'Execução Android expirou.' }), 150000);
       timer.unref();
-      const routine = !credentialCall && !deviceCall && yoloTurns.has(chat.id) ?
+      const routine = !browserCall && !credentialCall && !deviceCall && isYolo(chat) ?
         (target === 'ADB shell' || target === 'Termux' ? command : routineAndroidQuery(command, cwd, target)) : null;
       bridgeCalls.set(key, { request: id, chat, target, command: routine ?? command, cwd, timer, alias: credentialCall ? alias : null, credentialUrl, credentialFile });
       const automatic = routine !== null;
@@ -312,9 +534,11 @@ function notify({ method, params: p = {}, id }) {
     }
     const supported = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval',
       'item/tool/requestUserInput', 'tool/requestUserInput'];
-    const yoloApproval = chat && yoloTurns.has(chat.id) && method === 'item/fileChange/requestApproval';
+    const yoloApproval = chat && isYolo(chat) &&
+      ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'].includes(method);
     if (chat && (yoloApproval || (method === 'item/commandExecution/requestApproval' && previouslyAuthorizedDeletion(chat, p)))) {
-      send({ id, result: { decision: 'accept' } });
+      send({ id, result: method === 'item/permissions/requestApproval'
+        ? { permissions: p.permissions || {}, scope: 'turn' } : { decision: 'accept' } });
       return;
     }
     if (chat && supported.includes(method)) {
@@ -333,40 +557,78 @@ function notify({ method, params: p = {}, id }) {
       break;
     case 'turn/started':
       chat.running = true;
+      catalogVersion++;
       chat.turn = p.turn.id;
       chat.turnStartedMs = Number.isFinite(p.turn.startedAt) ? p.turn.startedAt * 1000 : Date.now();
       break;
     case 'item/agentMessage/delta':
-      buffer.set(p.itemId, (buffer.get(p.itemId) || '') + p.delta);
-      item(chat, p.itemId, 'agent', { text: buffer.get(p.itemId) });
+      item(chat, p.itemId, 'agent', { text: (messagesById(chat).get(p.itemId)?.text || '') + p.delta });
       break;
     case 'item/commandExecution/outputDelta': {
-      const current = chat.messages.find(message => message.id === p.itemId);
+      const current = messagesById(chat).get(p.itemId);
       const output = (current?.output || '') + p.delta;
       item(chat, p.itemId, 'command', { output: output.slice(-24000), truncated: Boolean(current?.truncated || output.length > 24000) });
+      break;
+    }
+    case 'item/fileChange/patchUpdated':
+      recordPatch(chat, p.itemId, p.changes, messagesById(chat).get(p.itemId)?.status || 'inProgress');
+      break;
+    case 'item/fileChange/outputDelta': {
+      const output = (messagesById(chat).get(p.itemId)?.output || '') + p.delta;
+      item(chat, p.itemId, 'change', { output: output.slice(-4000) });
+      break;
+    }
+    case 'item/mcpToolCall/progress':
+      item(chat, p.itemId, 'command', { output: p.message.slice(0, 4000) });
+      break;
+    case 'turn/plan/updated': {
+      const completed = p.plan.filter(step => step.status === 'completed').length;
+      const progress = p.plan.map(({step, status}) => (status === 'completed' ? '✓ ' : status === 'inProgress' ? '→ ' : '○ ') + step);
+      item(chat, 'plan-' + p.turnId, 'command', {
+        environment: 'Plano', text: completed + '/' + p.plan.length + ' etapas',
+        status: completed === p.plan.length ? 'completed' : 'inProgress',
+        output: [p.explanation, ...progress].filter(Boolean).join('\n').slice(0, 16000)
+      });
+      break;
+    }
+    case 'thread/compacted': {
+      // Legacy servers may send this in addition to contextCompaction.
+      const current = chat.messages.findLast(m => m.type === 'compaction' && m.turnId === p.turnId);
+      if (!current) item(chat, 'compact-' + p.turnId, 'compaction', { turnId: p.turnId, status: 'completed' });
+      chat.compactions = countCompactions(chat);
       break;
     }
     case 'item/started':
     case 'item/completed':
       if (entry.type === 'agentMessage') {
         if (entry.text || method === 'item/completed') item(chat, entry.id, 'agent', { text: entry.text });
-        if (method === 'item/completed') buffer.delete(entry.id);
       }
       if (entry.type === 'commandExecution') {
-        const previous = chat.messages.find(message => message.id === entry.id);
+        const previous = messagesById(chat).get(entry.id);
         const started = entry.startedAtMs ?? previous?.startedAt ?? (method === 'item/started' ? Date.now() : null);
         item(chat, entry.id, 'command', { text: entry.command, status: entry.status, exit: entry.exitCode,
           startedAt: started,
           durationMs: entry.durationMs ?? (method === 'item/completed' && started !== null ? Math.max(0, Date.now() - started) : null),
           ...(entry.aggregatedOutput == null ? {} : { output: entry.aggregatedOutput.slice(-24000), truncated: entry.aggregatedOutput.length > 24000 }) });
       }
-      if (entry.type === 'fileChange') {
-        item(chat, entry.id, 'change', { text: entry.changes.map(change => change.path).join('\n'), status: entry.status });
+      if (entry.type === 'fileChange') recordPatch(chat, entry.id, entry.changes, entry.status);
+      if (entry.type === 'contextCompaction') {
+        const turnId = p.turnId ?? chat.turn;
+        const key = messagesById(chat).has('compact-' + turnId) ? 'compact-' + turnId : entry.id;
+        item(chat, key, 'compaction', { turnId, status: method === 'item/started' ? 'running' : 'completed' });
+        chat.compactions = countCompactions(chat);
+      }
+      if (entry.type === 'plan') item(chat, entry.id, 'agent', { text: entry.text });
+      if (['mcpToolCall', 'webSearch', 'collabAgentToolCall', 'subAgentActivity'].includes(entry.type)) {
+        recordActivity(chat, entry, method === 'item/completed');
       }
       break;
+    case 'item/plan/delta':
+      item(chat, p.itemId, 'agent', { text: (messagesById(chat).get(p.itemId)?.text || '') + p.delta });
+      break;
     case 'turn/diff/updated': {
-      if (typeof p.diff === 'string' && p.diff) {
-        item(chat, 'diff-' + p.turnId, 'diff', { text: p.diff.slice(0, 120000), truncated: p.diff.length > 120000 });
+      if (typeof p.diff === 'string') {
+        item(chat, 'diff-' + p.turnId, 'diff', { ...diffStats(p.diff), text: p.diff.slice(0, 120000), truncated: p.diff.length > 120000 });
       }
       break;
     }
@@ -374,6 +636,29 @@ function notify({ method, params: p = {}, id }) {
       chat.usage = p.tokenUsage;
       break;
     case 'turn/completed': {
+      // Reconcile events missed during startup or while reattaching to an active turn.
+      for (const entry of p.turn.items || []) {
+        if (!['fileChange', 'mcpToolCall', 'webSearch', 'collabAgentToolCall', 'subAgentActivity',
+          'contextCompaction', 'commandExecution', 'agentMessage', 'plan'].includes(entry.type)) continue;
+        const current = messagesById(chat).get(entry.id);
+        if (current && !['running', 'inProgress', 'in_progress'].includes(current.status)) continue;
+        notify({ method: 'item/completed', params: { threadId: p.threadId, turnId: p.turn.id, item: entry } });
+      }
+      const snapshot = snapshots.get(chat);
+      if (snapshot) {
+        snapshots.delete(chat);
+        const events = chat.messages.slice(snapshot.startIndex);
+        if (events.some(m => m.type === 'command' && !m.environment) &&
+            !events.some(m => m.type === 'change' || (m.type === 'diff' && m.text))) {
+          const active = chat.inFlight;
+          compareSources(chat, snapshot.before).catch(() => []).then(changes => {
+            if (!chat.running || chat.inFlight !== active) return;
+            if (changes.length) recordPatch(chat, 'source-' + p.turn.id, changes, 'completed');
+            notify({ method, params: { ...p, turn: { ...p.turn, items: [] } } });
+          }).catch(error => console.error(error.message));
+          return;
+        }
+      }
       const finishedAt = Number.isFinite(p.turn.completedAt) ? p.turn.completedAt * 1000 : Date.now();
       const durationMs = Number.isFinite(p.turn.durationMs) ? p.turn.durationMs :
         Number.isFinite(chat.turnStartedMs) ? Math.max(0, finishedAt - chat.turnStartedMs) : null;
@@ -381,14 +666,18 @@ function notify({ method, params: p = {}, id }) {
         const id = p.turn.id || chat.turn || chat.inFlight || randomUUID();
         item(chat, 'worked-' + id, 'worked', { durationMs, finishedAt });
       }
+      for (const message of chat.messages) {
+        if (message.type === 'compaction' && message.status === 'running') item(chat, message.id, 'compaction', { status: 'interrupted' });
+      }
       delete chat.turnStartedMs;
       yoloTurns.delete(chat.id);
       deletionConsent.delete(chat.id);
       chat.running = false;
+      catalogVersion++;
       delete chat.inFlight;
       chat.turn = null;
       for (const entry of chat.messages) {
-        if (entry.type === 'command' && ['inProgress', 'in_progress'].includes(entry.status)) {
+        if (['change', 'command'].includes(entry.type) && ['inProgress', 'in_progress'].includes(entry.status)) {
           item(chat, entry.id, 'command', { status: 'interrupted',
             durationMs: Number.isFinite(entry.startedAt) ? Math.max(0, finishedAt - entry.startedAt) : null });
         }
@@ -429,7 +718,6 @@ function connect() {
       call.abort?.abort();
     }
     bridgeCalls.clear();
-    buffer.clear();
     for (const [id, finish] of pending) {
       pending.delete(id);
       finish({ message: error?.message || 'O serviço Codex foi encerrado.', status: 503 });
@@ -438,7 +726,9 @@ function connect() {
     for (const chat of chats.values()) {
       if (!chat.running) continue;
       interrupted.push(chat);
+      snapshots.delete(chat);
       chat.running = false;
+      catalogVersion++;
       chat.turn = null;
       delete chat.inFlight;
       delete chat.turnStartedMs;
@@ -520,7 +810,7 @@ async function createChat(id, requestedDirectory, preferredModel, preferredEffor
     storage = internalWorkspace;
     await fs.mkdir(path.join(storage, id), { recursive: true });
   }
-  const chat = { id, cwd, storage, title: 'Nova conversa', createdAt: Date.now(), messages: [],
+  const chat = { id, cwd, storage, projectDirectory: requestedDirectory ? null : cwd, title: 'Nova conversa', createdAt: Date.now(), messages: [],
     ...(typeof preferredModel === 'string' && preferredModel.length <= 120 && preferredModel ? { model: preferredModel } : {}),
     ...(typeof preferredEffort === 'string' && preferredEffort.length <= 40 && preferredEffort ? { effort: preferredEffort } : {}) };
   chats.set(id, chat);
@@ -528,6 +818,22 @@ async function createChat(id, requestedDirectory, preferredModel, preferredEffor
   catch (error) { chats.delete(id); throw error; }
   touch();
   return chat;
+}
+
+async function removeEmptyChatProject(chat) {
+  if (!validId(chat.id)) return;
+  // Older conversations used the chat UUID directly under one of the default roots.
+  const roots = [workspace, internalWorkspace, '/sdcard/codex-android/arquivos do chat'];
+  const defaults = roots.map(root => path.join(root, chat.id));
+  const project = Object.hasOwn(chat, 'projectDirectory') ? chat.projectDirectory : chat.cwd;
+  if (!defaults.includes(project)) return;
+  try {
+    await fs.rmdir(project);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(error.code)) {
+      console.warn('A pasta vazia da conversa não pôde ser removida:', error.code);
+    }
+  }
 }
 
 const imagePath = file => /\.(png|jpe?g|webp|gif)$/i.test(file);
@@ -561,13 +867,14 @@ const files = {
 };
 
 http.createServer(async (request, response) => {
-  function reply(data, status = 200, type = 'application/json; charset=utf-8') {
+  async function reply(data, status = 200, type = 'application/json; charset=utf-8') {
     const payload = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
     const compressed = type.startsWith('application/json') && payload.length > 16384 &&
       /(?:^|[,\s])gzip(?:$|[,\s])/.test(request.headers['accept-encoding'] || '');
-    const body = compressed ? gzipSync(payload) : payload;
+    const body = compressed ? await compress(payload, { level: 1 }).catch(() => payload) : payload;
+    if (response.destroyed) return;
     response.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store',
-      'Content-Length': body.length, ...(compressed ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
+      'Content-Length': body.length, ...(body !== payload ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
       'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy': "default-src 'self'; img-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" });
     response.end(body);
@@ -627,14 +934,17 @@ http.createServer(async (request, response) => {
         const requests = [...approvals.values()];
         const since = id && !cached ? null : url.searchParams.get('since');
         if (since !== null && Number(since) === version) return reply({ version, unchanged: true,
+          // The local preview may be opened after the first poll without a new server event.
+          approvals: requests.filter(a => a.chatId === id && a.params?.target === 'Prévia local'),
           automatic: requests.filter(a => a.automatic) });
         const messagesDelta = selected && since !== null && /^\d+$/.test(since) && Number(since) <= version;
         const chat = messagesDelta ? { ...selected, messages: selected.messages.filter(entry =>
           (itemVersions.get(entry) || 0) > Number(since)) } : selected;
         return reply({ version, chat, messagesDelta: Boolean(messagesDelta), approvals: requests.filter(a => a.chatId === id && !a.automatic),
           automatic: requests.filter(a => a.automatic),
-          chats: [...summaries.values()].reverse().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-            .map(({ id, title, pinned, archived }) => ({ id, title, running: chats.get(id)?.running === true, pinned, archived })) });
+          catalogVersion,
+          chats: messagesDelta && url.searchParams.get('catalog') === String(catalogVersion) ? undefined : [...summaries.values()].reverse().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .map(({ id, title, pinned, archived, cwd }) => ({ id, title, cwd, running: chats.get(id)?.running === true, pinned, archived })) });
       }
       if (route === 'api/media') {
         const file = await selectable(url.searchParams.get('path') || '', true);
@@ -731,12 +1041,23 @@ http.createServer(async (request, response) => {
         ]);
         return reply({ info, account, limits, workspace });
       }
+      if (route === 'api/integrations') {
+        const id = url.searchParams.get('chat');
+        const chat = id ? await getChat(id) : null;
+        await connect();
+        const errors = [];
+        const [servers, skills] = await Promise.all([
+          discoverServers(chat).catch(error => { errors.push('MCP · ' + error.message); return []; }),
+          discoverSkills(chat, errors).catch(error => { errors.push('Skills · ' + error.message); return []; })
+        ]);
+        return reply({ servers, skills, errors });
+      }
       if (route === 'api/models') {
         await connect();
         const models = [];
         let cursor;
         do {
-          const page = await rpc('model/list', { cursor });
+          const page = await rpc('model/list', { cursor, includeHidden: true });
           models.push(...page.data);
           cursor = page.nextCursor;
         } while (cursor);
@@ -759,6 +1080,24 @@ http.createServer(async (request, response) => {
     const mediaType = request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (mediaType !== 'application/json') return reply({ error: 'O serviço espera JSON neste pedido.' }, 415);
     const data = JSON.parse((await bytes(request, 2 * 1024 * 1024)).toString());
+    if (route === 'api/yolo') {
+      if (!embedded || typeof data.enabled !== 'boolean') return reply({ error: 'Modo inválido.' }, 400);
+      mobileYolo = data.enabled;
+      for (const chat of chats.values()) {
+        if (!chat.running) continue;
+        if (data.enabled) {
+          yoloTurns.add(chat.id);
+          approveYoloRequests(chat.id);
+        } else {
+          yoloTurns.delete(chat.id);
+          for (const request of approvals.values()) {
+            if (request.chatId === chat.id && request.android && ['ADB shell', 'Termux'].includes(request.params?.target)) request.automatic = false;
+          }
+          touch();
+        }
+      }
+      return reply({});
+    }
     if (route === 'api/login') {
       await connect();
       if (login) return reply(login);
@@ -807,7 +1146,43 @@ http.createServer(async (request, response) => {
       }
       return reply(await creation, 201);
     }
-    const chat = await getChat(data.chat);
+    const chat = route === 'api/skill' && !data.chat ? null : await getChat(data.chat);
+    if (route === 'api/context-stats') {
+      if (process.env.CODEX_MOBILE_CONTEXT_MODE !== '1' || !chat.thread) {
+        return reply({error:'Ative o Context Mode e inicie a conversa.'},409);
+      }
+      await connect();
+      if (!loaded.has(chat.thread)) {
+        await rpc('thread/resume', {threadId:chat.thread, cwd:chat.cwd, excludeTurns:true});
+        loaded.add(chat.thread);
+      }
+      const result = await rpc('mcpServer/tool/call', {
+        threadId:chat.thread, server:'context-mode', tool:'ctx_stats', arguments:{}
+      });
+      const report = result.content.filter(part => part.type === 'text').map(part => part.text).join('\n').slice(0,12000);
+      if (result.isError || !report) return reply({error:'Relatório do Context Mode indisponível.'},502);
+      return reply({report});
+    }
+    if (route === 'api/compact') {
+      idle(chat);
+      if (!chat.thread) return reply({ error: 'Envie uma mensagem antes de compactar.' }, 409);
+      await connect();
+      if (!loaded.has(chat.thread)) {
+        await rpc('thread/resume', { threadId: chat.thread, cwd: chat.cwd, excludeTurns: true });
+        loaded.add(chat.thread);
+      }
+      idle(chat);
+      await rpc('thread/compact/start', { threadId: chat.thread });
+      return reply({}, 202);
+    }
+    if (route === 'api/skill') {
+      if (typeof data.enabled !== 'boolean' || typeof data.path !== 'string' || !path.isAbsolute(data.path))
+        return reply({ error: 'Seleção inválida.' }, 400);
+      await connect();
+      const skills = await discoverSkills(chat, []);
+      if (!skills.some(skill => skill.path === data.path)) return reply({ error: 'Skill indisponível neste projeto.' }, 404);
+      return reply(await rpc('skills/config/write', { path: data.path, enabled: data.enabled }));
+    }
     if (route === 'api/attach-local') {
       if (!Array.isArray(data.paths) || !data.paths.length || data.paths.length > 20) {
         throw new Error('Selecione entre 1 e 20 arquivos.');
@@ -860,6 +1235,7 @@ http.createServer(async (request, response) => {
             await writeQueue;
           }
         } finally { touch(); }
+        await removeEmptyChatProject(chat);
         return reply({});
       }
       if (data.action === 'rename') {
@@ -897,6 +1273,7 @@ http.createServer(async (request, response) => {
         throw new Error('Solicitação de credencial inválida ou expirada.');
       }
       if (call.credentialFile) {
+        snapshots.delete(chat);
         if (credential.type !== 'TOKEN' || typeof credential.secret !== 'string' || !credential.secret ||
             credential.secret.length > 20000) throw new Error('A exportação aceita uma credencial do tipo Token.');
         const root = await directory(chat.cwd);
@@ -907,6 +1284,7 @@ http.createServer(async (request, response) => {
         try { await handle.writeFile(credential.secret, 'utf8'); }
         catch (error) { await handle.close(); await fs.unlink(file).catch(() => {}); throw error; }
         await handle.close();
+        chat.credentialFiles = [...new Set([...(chat.credentialFiles || []), call.credentialFile])];
         finishBridge(key, { exit: 0, stdout: 'Arquivo criado: ' + call.credentialFile });
         return reply({});
       }
@@ -949,7 +1327,7 @@ http.createServer(async (request, response) => {
       call.timer.unref();
       call.running = true;
       call.startedAt = Date.now();
-      item(chat, String(data.id), 'command', { text: call.command, status: 'inProgress', environment: call.target, startedAt: call.startedAt });
+      item(chat, String(data.id), 'command', { text: call.target === 'Prévia local' ? JSON.parse(call.command).action : call.command, status: 'inProgress', environment: call.target, startedAt: call.startedAt });
       touch();
       return reply({ command: call.command, cwd: call.cwd, target: call.target, automatic: request.automatic === true });
     }
@@ -1056,9 +1434,9 @@ http.createServer(async (request, response) => {
           touch();
           throw error;
         }
-        message.delivery = 'accepted';
-        await save(chat);
+        item(chat, requestId, 'user', { delivery: 'accepted' });
         touch();
+        await save(chat);
         return reply({}, 202);
       }
       idle(chat);
@@ -1067,6 +1445,7 @@ http.createServer(async (request, response) => {
       const attachments = Array.isArray(data.attachments) ? data.attachments : [];
       if (!text && !attachments.length) throw new Error('Escreva uma mensagem ou escolha um arquivo.');
       chat.running = true;
+      catalogVersion++;
       chat.turn = null;
       touch();
       try {
@@ -1090,7 +1469,7 @@ http.createServer(async (request, response) => {
         const context = paths.length ? '\n\nArquivos selecionados no Android (caminhos no Ubuntu):\n' +
           paths.map(({ file }) => '- ' + file).join('\n') : '';
         const input = [{ type: 'text', text: text + context, text_elements: [] }];
-        const yolo = embedded && data.yolo === true;
+        const yolo = embedded && (mobileYolo ?? (data.yolo === true));
         if (embedded) {
           const credentials = Array.isArray(data.credentialMetadata) ? data.credentialMetadata.slice(0, 20)
             .filter(item => item && typeof item.name === 'string' &&
@@ -1105,6 +1484,9 @@ http.createServer(async (request, response) => {
           const ordinal = chat.messages.filter(message => message.type === 'user').length + 1;
           input.push({ type: 'text', text: [
             'Codex Mobile UI metadata. This is user message #' + ordinal + ' in this chat.',
+            ...(process.env.CODEX_MOBILE_CONTEXT_MODE === '1' ? [
+              'Context Mode: when available, prefer ctx_execute for large results, ctx_index and ctx_search for repeated lookups. After compaction use ctx_resume for this session. Keep secrets out of indexes.'
+            ] : []),
             'When referencing a user message, use [mensagem](message:N) with its 1-based user message number.',
             'Use Markdown links to show existing paths, e.g. [arquivo](./relatorio.md) and [pasta](./Anexos/).',
             'To display a download button for an APK, put its Markdown link in its own paragraph, e.g. [Baixar APK](./app.apk). Use a real local path or HTTPS URL.',
@@ -1127,14 +1509,18 @@ http.createServer(async (request, response) => {
           yoloTurns.add(chat.id);
           deletionConsent.set(chat.id, exactDeletionTargets(text));
         }
+        const before = await sourceSnapshot(chat).catch(() => null);
+        if (before) snapshots.set(chat, { before, startIndex: chat.messages.length });
         await rpc('turn/start', { threadId: chat.thread, cwd: chat.cwd, model: chat.model, effort: chat.effort, input,
           ...(embedded ? { approvalPolicy: yolo ? 'on-request' : 'untrusted' } : {}) });
-        message.delivery = 'accepted';
+        item(chat, requestId, 'user', { delivery: 'accepted' });
+        touch();
         await save(chat);
         return reply({}, 202);
       } catch (error) {
         yoloTurns.delete(chat.id);
         deletionConsent.delete(chat.id);
+        snapshots.delete(chat);
         const message = chat.messages.find(item => item.id === requestId && item.delivery === 'starting');
         if (chat.inFlight === requestId) {
           delete chat.inFlight;
@@ -1145,6 +1531,7 @@ http.createServer(async (request, response) => {
           await save(chat).catch(console.error);
         }
         chat.running = false;
+        catalogVersion++;
         touch();
         throw error;
       }

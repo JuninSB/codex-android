@@ -1,6 +1,9 @@
 package local.codex.mobile.ui
 
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.background
+import local.codex.mobile.core.parseDiffLines
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -109,8 +112,15 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
 }
 
 @Composable internal fun MarkdownBody(source: String, selectable: Boolean = true) {
-    val root by produceState<Node?>(null, source) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { parser.parse(source) }
+    // Short messages can be formatted on the first frame. Keep larger streaming
+    // replies on the worker dispatcher, showing the last parsed prefix until ready.
+    val root: Node? = if (source.length <= 1024) {
+        remember(source) { parser.parse(source) }
+    } else {
+        val document by produceState<Node?>(null, source) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { parser.parse(source) }
+        }
+        document
     }
     val body: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -131,6 +141,21 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
                 val local = artifacts?.resolve(only.destination, allowBare = true)
                 val remote = only.destination.takeIf { it.startsWith("https://") && safeUrl(it) }
                 val apk = (local ?: remote)?.substringBefore('?')?.endsWith(".apk", ignoreCase = true) == true
+                if (local != null && isVideo(local) && artifacts?.connected == true) {
+                    val links = androidx.compose.ui.platform.LocalUriHandler.current
+                    val media = remember(local, artifacts) { artifacts.media(local) }
+                    var play by remember(local) { mutableStateOf(false) }
+                    if (play && media != null) VideoPlayer(media)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (media != null) TextButton(onClick = { play = !play }) {
+                            Text(if (play) "Fechar vídeo" else "Reproduzir vídeo")
+                        }
+                        TextButton(onClick = { links.openUri(artifactLink(local)) }) {
+                            Text(local.substringAfterLast('/'), maxLines = 1)
+                        }
+                    }
+                    return
+                }
                 if (apk || (local != null && !isArtifactImage(local))) {
                     val target = if (apk) "codex-download:" + android.net.Uri.encode(local ?: remote!!)
                         else artifactLink(local!!)
@@ -214,11 +239,12 @@ private fun AnnotatedString.Builder.inline(node: Node, artifacts: ArtifactAccess
             }
         }
         is TableBlock -> Surface(color = Ink.Surface, shape = RoundedCornerShape(12.dp)) {
-            Column(Modifier.horizontalScroll(rememberScrollState()).padding(8.dp)) {
+            Column(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
                 node.children().forEach { section ->
                     val header = section is org.commonmark.ext.gfm.tables.TableHead
                     section.children().forEach { row ->
-                        Row {
+                        if (!header) HorizontalDivider(color = Ink.Divider)
+                        Row(Modifier.background(if (header) Ink.Control else Color.Transparent)) {
                             row.children().forEach { cell ->
                                 Text(buildAnnotatedString { inline(cell, artifacts) }, Modifier.width(136.dp).padding(8.dp),
                                     fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal)
@@ -338,7 +364,15 @@ private fun highlightedCode(value: String, language: String): AnnotatedString {
     }
     if (expanded) Dialog(onDismissRequest = { expanded = false },
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val full = remember(value, label) { highlightedCode(value, label) }
+        val clipboardSource = value
+        val isPatch = label.equals("diff", true)
+        val lines by produceState<List<local.codex.mobile.core.DiffLine>?>(null, value, isPatch) {
+            this.value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                if (isPatch) parseDiffLines(clipboardSource)
+                else clipboardSource.lineSequence().map { local.codex.mobile.core.DiffLine(null, null, it) }.toList()
+            }
+        }
+
         Surface(Modifier.fillMaxSize(), color = Ink.Surface) {
             Column(Modifier.safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -351,10 +385,30 @@ private fun highlightedCode(value: String, language: String): AnnotatedString {
                     }
                 }
                 HorizontalDivider(color = Ink.Divider)
-                Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    SelectionContainer {
-                        Text(full, (if (wrap) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()))
-                            .padding(14.dp), style = mono)
+                val content = lines
+                if (content == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else SelectionContainer {
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 10.dp)) {
+                        itemsIndexed(content) { index, line ->
+                            val color = when {
+                                line.new != null && line.old == null -> Color(0xFF123325)
+                                line.new == null && line.old != null -> Color(0xFF401F27)
+                                line.text.startsWith("@@") -> Color(0xFF1C2A42)
+                                else -> Color.Transparent
+                            }
+                            Row(Modifier.fillMaxWidth().background(color).padding(horizontal = 8.dp)) {
+                                val gutter = if (isPatch) listOf(line.old, line.new).joinToString(" ") {
+                                    it?.toString().orEmpty().padStart(4)
+                                } else (index + 1).toString().padStart(4)
+                                Text("$gutter  ", style = mono, color = Ink.Muted)
+                                val code = remember(line.text, label) {
+                                    if (line.text.length > 4096) AnnotatedString(line.text)
+                                    else highlightedCode(line.text, label)
+                                }
+                                Text(code, if (wrap) Modifier.weight(1f) else Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                    style = mono, softWrap = wrap)
+                            }
+                        }
                     }
                 }
             }

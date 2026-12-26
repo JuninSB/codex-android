@@ -72,8 +72,12 @@ class MainActivity : ComponentActivity() {
                 }
                 val current by nav.currentBackStackEntryAsState()
                 val route = current?.destination?.route
-                DisposableEffect(route) {
-                    if (route == "credentials") window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                androidx.lifecycle.compose.LifecycleStartEffect(vm) {
+                    vm.foreground = true
+                    onStopOrDispose { vm.foreground = false }
+                }
+                DisposableEffect(route, state.credentialRequest) {
+                    if (route?.startsWith("credentials") == true || state.credentialRequest != null) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
                 }
@@ -285,7 +289,9 @@ class MainActivity : ComponentActivity() {
                         }, dismissButton = { TextButton(onClick = { downloadPrompt = null }) { Text("Cancelar") } })
                 }
                 CompositionLocalProvider(
-                    LocalArtifactAccess provides ArtifactAccess(state.chat?.string("cwd"), state.connected, vm::readFile, vm::mediaUrl, vm::download),
+                    LocalArtifactAccess provides remember(state.chat?.string("cwd"), state.connected, vm) {
+                        ArtifactAccess(state.chat?.string("cwd"), state.connected, vm::readFile, vm::mediaUrl, vm::download)
+                    },
                     LocalUriHandler provides object : UriHandler {
                         override fun openUri(uri: String) {
                             when {
@@ -369,9 +375,9 @@ class MainActivity : ComponentActivity() {
                                     SearchScreen(state, vm, back) { id -> vm.select(id); nav.popBackStack() }
                                 }
                                 composable("settings") {
-                                    Settings(state, back, { vm.usage(); nav.navigate("usage") }, askGrant, vm::logout, connectTermux, connectShizuku, background, setBackground)
+                                    Settings(state, back, { vm.usage(); nav.navigate("usage") }, askGrant, vm::logout, connectTermux, connectShizuku, background, setBackground, vm::repairEnvironment, vm)
                                 }
-                                composable("usage") { Usage(state, back) }
+                                composable("usage") { Usage(state, back, vm) }
                                 composable("credentials?alias={alias}", arguments = listOf(
                                     navArgument("alias") { type = NavType.StringType; nullable = true; defaultValue = null }
                                 )) { entry ->
@@ -379,7 +385,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             when (modal) {
-                                "meters" -> UsageSheet(state, dismiss = { modal = null })
+                                "meters" -> UsageSheet(state, vm, dismiss = { modal = null })
                                 "configure" -> ConfigurationSheet(state, { modal = null }) { model, effort ->
                                     vm.configure(model, effort) { modal = null }
                                 }

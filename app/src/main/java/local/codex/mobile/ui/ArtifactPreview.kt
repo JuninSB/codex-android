@@ -2,7 +2,10 @@ package local.codex.mobile.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
+import android.widget.ImageView
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import android.widget.MediaController
@@ -17,8 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
@@ -61,10 +62,10 @@ internal fun artifactLink(path: String) = "codex-file:" + Uri.encode(path)
 internal fun isArtifactImage(path: String) = path.substringAfterLast('.').lowercase() in
     setOf("png", "jpg", "jpeg", "webp", "gif")
 
-private fun isVideo(path: String) = path.substringAfterLast('.').lowercase() in
+internal fun isVideo(path: String) = path.substringAfterLast('.').lowercase() in
     setOf("mp4", "m4v", "webm", "mkv", "mov", "3gp")
 
-@Composable private fun VideoPlayer(address: String) {
+@Composable internal fun VideoPlayer(address: String) {
     var error by remember(address) { mutableStateOf(false) }
     if (error) {
         Text("Este formato de vídeo não pôde ser reproduzido pelo Android.",
@@ -78,14 +79,16 @@ private fun isVideo(path: String) = path.substringAfterLast('.').lowercase() in
                 setMediaController(MediaController(context).also { it.setAnchorView(this) })
                 setOnErrorListener { _, _, _ -> error = true; true }
                 setVideoURI(Uri.parse(address))
-                setOnPreparedListener { start() }
+                setOnPreparedListener { player ->
+                    if (player.videoWidth > 0) start()
+                }
             }
         },
         onRelease = { it.stopPlayback() }
     )
 }
 
-private data class Preview(val name: String, val truncated: Boolean, val image: ImageBitmap?, val text: String?, val directory: String?, val size: Long)
+private data class Preview(val name: String, val truncated: Boolean, val image: Drawable?, val text: String?, val directory: String?, val size: Long)
 
 @Composable private fun rememberPreview(path: String, metadata: Boolean = false): State<Result<Preview>?> {
     val access = LocalArtifactAccess.current
@@ -96,12 +99,10 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
             val file = access.read(path, false, metadata)
             Result.success(withContext(Dispatchers.Default) {
                 val bitmap = if (file.image) {
-                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(file.bytes, 0, file.bytes.size, options)
-                    options.inJustDecodeBounds = false
-                    options.inSampleSize = 1
-                    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 1600) options.inSampleSize *= 2
-                    BitmapFactory.decodeByteArray(file.bytes, 0, file.bytes.size, options)?.asImageBitmap()
+                    ImageDecoder.decodeDrawable(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(file.bytes))) { decoder, info, _ ->
+                        val edge = maxOf(info.size.width, info.size.height)
+                        if (edge > 1600) decoder.setTargetSampleSize((edge + 1599) / 1600)
+                    }
                 } else null
                 val text = if (file.image || file.bytes.any { it == 0.toByte() }) null else file.bytes.decodeToString()
                 Preview(file.name, file.truncated, bitmap, text, file.directory, file.size)
@@ -113,12 +114,29 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
     }
 }
 
+@Composable private fun ArtifactImage(image: Drawable, label: String, modifier: Modifier) {
+    val ratio = image.intrinsicWidth.toFloat() / image.intrinsicHeight.coerceAtLeast(1)
+    key(image) {
+        AndroidView(modifier = modifier.aspectRatio(ratio.coerceIn(.25f, 5f)), factory = { context ->
+            ImageView(context).apply {
+                contentDescription = label
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageDrawable(image)
+                (image as? AnimatedImageDrawable)?.start()
+            }
+        }, onRelease = {
+            (image as? AnimatedImageDrawable)?.stop()
+            it.setImageDrawable(null)
+        })
+    }
+}
+
 @Composable internal fun InlineArtifactImage(path: String, label: String) {
     val uri = LocalUriHandler.current
     val preview by rememberPreview(path)
     val bitmap = preview?.getOrNull()?.image
     if (bitmap != null) {
-        Image(bitmap, label, Modifier.fillMaxWidth().heightIn(max = 290.dp)
+        ArtifactImage(bitmap, label, Modifier.fillMaxWidth().heightIn(max = 290.dp)
             .clickable(onClickLabel = "Abrir imagem no explorador") { uri.openUri(artifactLink(path)) })
     } else {
         TextButton(onClick = { uri.openUri(artifactLink(path)) }) {
@@ -172,9 +190,10 @@ private data class Preview(val name: String, val truncated: Boolean, val image: 
                     preview == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     video && file?.size == 0L -> Text("Este arquivo de vídeo está vazio (0 bytes).")
                     video && file != null && media != null -> key(media) { VideoPlayer(media) }
-                    file?.image != null -> Image(file.image, file.name, Modifier.fillMaxWidth().heightIn(max = 400.dp))
+                    file?.image != null -> ArtifactImage(file.image, file.name, Modifier.fillMaxWidth().heightIn(max = 400.dp))
                     file?.text != null -> {
-                        Text(file.text, style = mono)
+                        if (filename.endsWith(".md", true)) MarkdownBody(file.text)
+                        else CodePanel(filename.substringAfterLast('.', "Texto"), file.text)
                         if (file.truncated) Text("Prévia parcial", color = Ink.Muted)
                     }
                     file != null -> Text("Prévia indisponível para este formato.")
